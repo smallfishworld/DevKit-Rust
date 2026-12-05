@@ -17,7 +17,7 @@
 
 ## 3. Phase 2: 核心通信、终端、网络与大日志服务
 
-- [ ] 3.1 实现串口服务（`serialport` 专用收发线程、`tx_broker` 发送仲裁、`secret_redactor` 跨批口令脱敏、YMODEM/ZMODEM 进度与取消、12 个月默认日志保留清理、系统防休眠与休眠/唤醒审计标记、顶部连接参数预设）并适配复用 `SerialPanel.vue`，验证串口收发、清屏边界、20 万行彩色回滚与按需磁盘历史测试全部通过
+- [x] 3.1 实现串口服务（`serialport` 专用收发线程、`tx_broker` 发送仲裁、`secret_redactor` 跨批口令脱敏、YMODEM/ZMODEM 进度与取消、12 个月默认日志保留清理、系统防休眠与休眠/唤醒审计标记、顶部连接参数预设）并适配复用 `SerialPanel.vue`，验证串口收发、清屏边界、20 万行彩色回滚与按需磁盘历史测试全部通过
 - [x] 3.2 实现 SSH 与本地终端服务（`russh` 密码/私钥连接与 `keyring` 安全凭据存储/明文提示回退、`portable-pty` 多 Shell Profile 枚举与清理、终端尺寸同步、ACK 背压与磁盘历史）并适配 `SshPanel.vue` 与 `LocalTerminalPanel.vue`，通过 PTY 冒烟与断线清理测试
 - [x] 3.3 实现 SFTP 双栏文件管理服务（`russh-sftp` 本地/远端浏览与基础操作、递归上传下载、符号链接环检测、断线/取消即时清理半截文件）并适配 `SftpPanel.vue`，通过本地/回环集成测试验证环防护与半截文件清理
 - [x] 3.4 实现超大日志流式查看器服务（基于 `devkit-core::log_index` 的多实例会话、大文件随机行切片、流式布尔/正则过滤上限保护、`tail -f` 增量追踪与筛选导出）并适配 `LogViewerPanel.vue`，用百 MB 级多编码测试日志验证内存占用与查询性能

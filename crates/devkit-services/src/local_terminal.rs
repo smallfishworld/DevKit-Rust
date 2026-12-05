@@ -1,5 +1,5 @@
 use crate::config_store::ConfigStore;
-use crate::{BoxFuture, EventSink, ToolEvent, ToolService};
+use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
@@ -17,14 +17,20 @@ struct PtySession {
 pub struct LocalTerminalService {
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
+    ui: Arc<dyn HostUiBridge>,
     sessions: Mutex<HashMap<String, PtySession>>,
 }
 
 impl LocalTerminalService {
-    pub fn new(sink: Arc<dyn EventSink>, store: Arc<ConfigStore>) -> Self {
+    pub fn new(
+        sink: Arc<dyn EventSink>,
+        store: Arc<ConfigStore>,
+        ui: Arc<dyn HostUiBridge>,
+    ) -> Self {
         Self {
             sink,
             store,
+            ui,
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -239,7 +245,13 @@ impl ToolService for LocalTerminalService {
                     Ok(json!({ "ok": true }))
                 }
                 "output:reset" => Ok(json!({ "ok": true })),
-                "cwd:pick" => Ok(json!({ "ok": false, "canceled": true })),
+                "cwd:pick" => {
+                    if let Some(dir) = self.ui.pick_directory("选择本地终端工作目录").await {
+                        Ok(json!({ "ok": true, "cwd": dir }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
                 _ => Err(anyhow!("local-terminal 服务未知操作: {action}")),
             }
         })

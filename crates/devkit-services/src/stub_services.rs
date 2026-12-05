@@ -3,7 +3,6 @@ use crate::{BoxFuture, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_core::diff_engine::{diff_folders, diff_hex, diff_text, DEFAULT_MAX_DIFF_ROWS};
 use devkit_core::macro_codec::{import_devkit_macros_json, import_moba_macros};
-use devkit_plugins::PluginSnapshot;
 use devkit_updater::{DistributionKind, UpdateState};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -115,31 +114,6 @@ impl ToolService for DiffService {
                     Ok(json!({ "ok": true, "entries": entries }))
                 }
                 _ => Err(anyhow!("diff 服务未知操作: {action}")),
-            }
-        })
-    }
-}
-
-pub struct PluginsService;
-
-impl ToolService for PluginsService {
-    fn invoke<'a>(
-        &'a self,
-        _panel_id: &'a str,
-        action: &'a str,
-        _payload: Value,
-    ) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(async move {
-            match action {
-                "snapshot" | "list" => Ok(serde_json::to_value(PluginSnapshot::empty(
-                    env!("CARGO_PKG_VERSION"),
-                ))?),
-                "sources:list" => Ok(json!({
-                    "ok": true,
-                    "hostVersion": env!("CARGO_PKG_VERSION"),
-                    "sources": []
-                })),
-                _ => Ok(json!({ "ok": true })),
             }
         })
     }

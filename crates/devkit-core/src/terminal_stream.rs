@@ -9,7 +9,7 @@ pub struct StreamFrame {
     pub bytes: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputWindowStats {
     pub in_flight_bytes: usize,

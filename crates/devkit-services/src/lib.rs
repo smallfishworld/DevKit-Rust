@@ -4,6 +4,7 @@ pub mod config_store;
 pub mod local_terminal;
 pub mod logviewer;
 pub mod net;
+pub mod plugins_service;
 pub mod serial;
 pub mod settings;
 pub mod sftp;
@@ -13,12 +14,14 @@ pub mod tftp;
 pub mod win_native;
 
 use anyhow::{anyhow, Result};
+use devkit_plugins::bridge::StreamHub;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +49,27 @@ pub trait EventSink: Send + Sync {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// 宿主原生 UI 桥接：文件/目录选择器与系统目录打开（在 `src-tauri` 由 `rfd` 与系统命令实现）
+pub trait HostUiBridge: Send + Sync {
+    fn pick_directory(&self, title: &str) -> BoxFuture<'_, Option<String>>;
+    fn pick_file(&self, title: &str, filters: Vec<(String, Vec<String>)>) -> BoxFuture<'_, Option<String>>;
+    fn open_path(&self, path: &str) -> Result<()>;
+}
+
+pub struct NoopHostUiBridge;
+
+impl HostUiBridge for NoopHostUiBridge {
+    fn pick_directory(&self, _title: &str) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn pick_file(&self, _title: &str, _filters: Vec<(String, Vec<String>)>) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn open_path(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
 pub trait ToolService: Send + Sync {
     fn invoke<'a>(
         &'a self,
@@ -65,17 +89,31 @@ pub struct ServiceRegistry {
 
 impl ServiceRegistry {
     pub fn new(sink: Arc<dyn EventSink>) -> Self {
+        Self::with_ui(sink, Arc::new(NoopHostUiBridge))
+    }
+
+    pub fn with_ui(sink: Arc<dyn EventSink>, ui: Arc<dyn HostUiBridge>) -> Self {
         let store = Arc::new(config_store::ConfigStore::default_location());
+        let stream_hub = Arc::new(Mutex::new(StreamHub::new()));
         let mut services: HashMap<String, Arc<dyn ToolService>> = HashMap::new();
         services.insert("settings".into(), Arc::new(settings::SettingsService::new(store.clone())));
         services.insert("codec".into(), Arc::new(codec::CodecService));
         services.insert(
             "local-terminal".into(),
-            Arc::new(local_terminal::LocalTerminalService::new(sink.clone(), store.clone())),
+            Arc::new(local_terminal::LocalTerminalService::new(
+                sink.clone(),
+                store.clone(),
+                ui.clone(),
+            )),
         );
         services.insert(
             "serial".into(),
-            Arc::new(serial::SerialService::new(sink.clone(), store.clone())),
+            Arc::new(serial::SerialService::new(
+                sink.clone(),
+                store.clone(),
+                ui.clone(),
+                stream_hub.clone(),
+            )),
         );
         services.insert("logviewer".into(), Arc::new(logviewer::LogViewerService::new()));
         services.insert(
@@ -84,14 +122,17 @@ impl ServiceRegistry {
         );
         services.insert(
             "tftp".into(),
-            Arc::new(tftp::TftpService::new(sink.clone(), store.clone())),
+            Arc::new(tftp::TftpService::new(sink.clone(), store.clone(), ui.clone())),
         );
         services.insert("bridge".into(), Arc::new(bridge::BridgeService::new(store.clone())));
         services.insert(
             "ssh".into(),
-            Arc::new(ssh::SshService::new(sink.clone(), store.clone())),
+            Arc::new(ssh::SshService::new(sink.clone(), store.clone(), ui.clone())),
         );
-        services.insert("sftp".into(), Arc::new(sftp::SftpService::new(store.clone())));
+        services.insert(
+            "sftp".into(),
+            Arc::new(sftp::SftpService::new(store.clone(), ui.clone())),
+        );
         #[cfg(windows)]
         {
             services.insert("input".into(), Arc::new(win_native::InputService));
@@ -106,7 +147,14 @@ impl ServiceRegistry {
             Arc::new(stub_services::QuickCmdsService::new(store.clone())),
         );
         services.insert("diff".into(), Arc::new(stub_services::DiffService));
-        services.insert("plugins".into(), Arc::new(stub_services::PluginsService));
+        services.insert(
+            "plugins".into(),
+            Arc::new(plugins_service::PluginsService::new(
+                sink,
+                store,
+                stream_hub,
+            )),
+        );
         services.insert("app-updates".into(), Arc::new(stub_services::AppUpdatesService));
         Self { services }
     }
@@ -203,7 +251,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(snap["plugins"].is_array());
+        assert_eq!(snap["ok"], true);
+        assert!(snap["statuses"].is_array());
 
         let upd = reg
             .invoke(ToolInvokeRequest {

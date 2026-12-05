@@ -1,5 +1,5 @@
 use crate::config_store::ConfigStore;
-use crate::{BoxFuture, ToolService};
+use crate::{BoxFuture, HostUiBridge, ToolService};
 use anyhow::{anyhow, Result};
 use russh::client;
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
@@ -78,13 +78,15 @@ struct ActiveSftp {
 
 pub struct SftpService {
     store: Arc<ConfigStore>,
+    ui: Arc<dyn HostUiBridge>,
     sessions: Mutex<HashMap<String, ActiveSftp>>,
 }
 
 impl SftpService {
-    pub fn new(store: Arc<ConfigStore>) -> Self {
+    pub fn new(store: Arc<ConfigStore>, ui: Arc<dyn HostUiBridge>) -> Self {
         Self {
             store,
+            ui,
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -260,7 +262,24 @@ impl ToolService for SftpService {
                     active.sftp.create_dir(&target).await?;
                     Ok(json!({ "ok": true }))
                 }
-                "pickKey" | "local:pickDir" => Ok(json!({ "ok": false, "canceled": true })),
+                "pickKey" => {
+                    if let Some(path) = self
+                        .ui
+                        .pick_file("选择 SFTP 私钥文件", vec![("Private Key".into(), vec!["pem".into(), "key".into(), "ppk".into(), "*".into()])])
+                        .await
+                    {
+                        Ok(json!({ "ok": true, "path": path }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
+                "local:pickDir" => {
+                    if let Some(dir) = self.ui.pick_directory("选择本地目录").await {
+                        Ok(json!({ "ok": true, "dir": dir }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
                 _ => Err(anyhow!("sftp 服务未知操作: {action}")),
             }
         })

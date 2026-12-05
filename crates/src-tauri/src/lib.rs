@@ -1,10 +1,60 @@
 use devkit_plugins::auth::{AuthProxyRequest, AuthProxyResponse, AuthScope, AuthSessionHost, CookieProvider};
-use devkit_services::{EventSink, ServiceRegistry, ToolEvent, ToolInvokeRequest};
+use devkit_services::{BoxFuture, EventSink, HostUiBridge, ServiceRegistry, ToolEvent, ToolInvokeRequest};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
+
+struct TauriHostUiBridge;
+
+impl HostUiBridge for TauriHostUiBridge {
+    fn pick_directory(&self, title: &str) -> BoxFuture<'_, Option<String>> {
+        let title = title.to_string();
+        Box::pin(async move {
+            rfd::AsyncFileDialog::new()
+                .set_title(&title)
+                .pick_folder()
+                .await
+                .map(|h| h.path().to_string_lossy().into_owned())
+        })
+    }
+
+    fn pick_file(
+        &self,
+        title: &str,
+        filters: Vec<(String, Vec<String>)>,
+    ) -> BoxFuture<'_, Option<String>> {
+        let title = title.to_string();
+        Box::pin(async move {
+            let mut dialog = rfd::AsyncFileDialog::new().set_title(&title);
+            for (name, exts) in &filters {
+                let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
+                dialog = dialog.add_filter(name, &ext_refs);
+            }
+            dialog
+                .pick_file()
+                .await
+                .map(|h| h.path().to_string_lossy().into_owned())
+        })
+    }
+
+    fn open_path(&self, path: &str) -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open").arg(path).spawn()?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("explorer").arg(path).spawn()?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("xdg-open").arg(path).spawn()?;
+        }
+        Ok(())
+    }
+}
 
 struct TauriEventSink {
     app: AppHandle,
@@ -161,7 +211,10 @@ pub fn run() {
             let sink = Arc::new(TauriEventSink {
                 app: app.handle().clone(),
             });
-            let registry = Arc::new(ServiceRegistry::new(sink));
+            let registry = Arc::new(ServiceRegistry::with_ui(
+                sink,
+                Arc::new(TauriHostUiBridge),
+            ));
             let cookies = Arc::new(TauriCookieProvider {
                 app: app.handle().clone(),
             });

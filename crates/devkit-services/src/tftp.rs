@@ -1,5 +1,5 @@
 use crate::config_store::ConfigStore;
-use crate::{BoxFuture, EventSink, ToolEvent, ToolService};
+use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -24,14 +24,20 @@ struct TftpInstance {
 pub struct TftpService {
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
+    ui: Arc<dyn HostUiBridge>,
     instances: Mutex<HashMap<String, TftpInstance>>,
 }
 
 impl TftpService {
-    pub fn new(sink: Arc<dyn EventSink>, store: Arc<ConfigStore>) -> Self {
+    pub fn new(
+        sink: Arc<dyn EventSink>,
+        store: Arc<ConfigStore>,
+        ui: Arc<dyn HostUiBridge>,
+    ) -> Self {
         Self {
             sink,
             store,
+            ui,
             instances: Mutex::new(HashMap::new()),
         }
     }
@@ -264,7 +270,21 @@ impl ToolService for TftpService {
                     self.stop_instance(panel_id).await;
                     Ok(json!({ "ok": true }))
                 }
-                "pick-dir" | "open-dir" => Ok(json!({ "ok": false, "canceled": true })),
+                "pick-dir" => {
+                    if let Some(dir) = self.ui.pick_directory("选择 TFTP 根目录").await {
+                        Ok(json!({ "ok": true, "dir": dir }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
+                "open-dir" => {
+                    if let Some(dir) = payload.get("dir").and_then(Value::as_str) {
+                        self.ui.open_path(dir)?;
+                        Ok(json!({ "ok": true }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
                 _ => {
                     let _ = self.instances.lock().await.get(panel_id).map(|i| &i.root_dir);
                     Err(anyhow!("tftp 服务未知操作: {action}"))
@@ -300,7 +320,7 @@ mod tests {
         assert!(TftpService::safe_resolve_path(&dir, "../etc/passwd").is_err());
 
         let store = Arc::new(ConfigStore::new(dir.join("cfg.json")));
-        let svc = TftpService::new(Arc::new(NoopSink), store);
+        let svc = TftpService::new(Arc::new(NoopSink), store, Arc::new(crate::NoopHostUiBridge));
         let started = svc
             .invoke(
                 "t1",

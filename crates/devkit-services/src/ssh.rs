@@ -1,5 +1,5 @@
 use crate::config_store::ConfigStore;
-use crate::{BoxFuture, EventSink, ToolEvent, ToolService};
+use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use russh::client::{self, Handle};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
@@ -37,14 +37,20 @@ struct SshSession {
 pub struct SshService {
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
+    ui: Arc<dyn HostUiBridge>,
     sessions: Mutex<HashMap<String, SshSession>>,
 }
 
 impl SshService {
-    pub fn new(sink: Arc<dyn EventSink>, store: Arc<ConfigStore>) -> Self {
+    pub fn new(
+        sink: Arc<dyn EventSink>,
+        store: Arc<ConfigStore>,
+        ui: Arc<dyn HostUiBridge>,
+    ) -> Self {
         Self {
             sink,
             store,
+            ui,
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -267,7 +273,36 @@ impl ToolService for SshService {
                     Ok(json!({ "ok": true }))
                 }
                 "output:reset" => Ok(json!({ "ok": true })),
-                "pick-key" | "log:open-dir" | "log:set-dir" => Ok(json!({ "ok": false, "canceled": true })),
+                "pick-key" => {
+                    if let Some(path) = self
+                        .ui
+                        .pick_file("选择 SSH 私钥文件", vec![("Private Key".into(), vec!["pem".into(), "key".into(), "ppk".into(), "*".into()])])
+                        .await
+                    {
+                        Ok(json!({ "ok": true, "path": path }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
+                "log:set-dir" => {
+                    if let Some(dir) = self.ui.pick_directory("选择 SSH 日志目录").await {
+                        self.store.set_section("sshLogDir", Value::String(dir.clone())).await?;
+                        Ok(json!({ "ok": true, "dir": dir }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
+                "log:open-dir" => {
+                    let saved = self.store.get_section("sshLogDir", Value::Null).await;
+                    let dir = saved
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| self.store.data_dir().join("ssh-logs"));
+                    let _ = std::fs::create_dir_all(&dir);
+                    self.ui.open_path(&dir.to_string_lossy())?;
+                    Ok(json!({ "ok": true }))
+                }
                 _ => Err(anyhow!("ssh 服务未知操作: {action}")),
             }
         })
