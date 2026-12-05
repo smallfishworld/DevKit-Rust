@@ -1,0 +1,43 @@
+schema: spec-driven
+
+context: |
+  Language: zh-CN
+  All artifacts must be written in zh-CN.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  DevKit-Rust 是嵌入式开发套件 DevKit 的 Rust 重构版本，采用方案 A 架构：
+  - 桌面壳与后端：Tauri v2 + Rust Cargo Workspace（tokio 异步运行时），彻底替换 Electron 与 Node 原生模块。
+  - 前端渲染层：复用原 DevKit（Electron 版）的 Vue 3.5 + TypeScript + Element Plus（暗色/多主题）+ Pinia + xterm.js（含 WebGL）前端代码，通过统一的 IPC 适配层对接 Tauri Command 与 Event。
+  - 核心定位：面向嵌入式软件开发的离线跨平台集成工具箱（Windows x64 优先完整能力，macOS / Linux 支持全部非 Windows 专属的核心工具），提供统一单通道 `tool:invoke(tool, action, panelId, payload)` 契约。
+  - 三大重点重构域：
+    1. 插件系统重构：定义与运行时解耦的 `PluginRuntime` trait，首选内嵌 `rquickjs` 轻量 JS 运行时承载外部设备插件，保留并强化多传输 `StreamSessionBridge`、租约/订阅/输入扣留/秘密值隔离与 HTTPS 扩展源 v2 治理。
+    2. 托管认证（`auth.session`）：采用 Tauri v2（>= 2.4.0）原生 `WebviewWindowBuilder::data_directory` 独立持久分区 + `window.cookies_for_url(url)` 读取含 HttpOnly/Secure 的 Cookie，经 Rust `reqwest` 代发同源 HTTPS 请求，Cookie 永不暴露给插件。
+    3. 自动更新重构：安装版（NSIS/MSI）采用官方 `tauri-plugin-updater` + Ed25519 签名校验与 GitHub Release `latest.json`；便携版（ZIP/Portable）采用纯 Rust 原子替换与回滚更新器，保留官方直连测速/镜像加速、SHA-256 校验、断点续传与程序目录用户文件保护。
+  - 纯算法与协议层（`devkit-core` crate）可使用 `rust-anything` 的录制/回放对拍策略，以原 DevKit 的 136 份测试文件作为黄金基线验证字节级等价。
+  - 现行需求唯一权威来源是 `openspec/specs/<capability>/spec.md`；禁止把未交付的规划误写为已交付。
+
+rules:
+  proposal:
+    - Keep scope, non-goals and capability boundaries explicit; list all capabilities introduced or refactored compared to Electron DevKit.
+    - Explicitly document the 3 refactored domains (plugin runtime, Tauri native auth.session cookies, updater) and phased delivery milestones.
+  specs:
+    - Each requirement MUST have at least one WHEN/THEN scenario.
+    - Describe externally observable behavior and clear contracts, not internal Rust struct or function names.
+    - Organize specs by capability under `specs/<capability>/spec.md` matching DevKit's domain taxonomy plus newly isolated capabilities where appropriate.
+  design:
+    - Describe Cargo workspace architecture, Tauri IPC bridge contract, data flow, backpressure/memory bounds, platform capability gating, failure handling and key architectural tradeoffs.
+    - For serial/terminal cover VT/ANSI guard, UTF-8/GBK decoding, scrollback vs disk archive boundary, and ACK flow control.
+    - For plugins and auth.session cover capability gating, lease fencing (connection generation), secret redaction and cookie isolation.
+  tasks:
+    - Group tasks by executable delivery phases (Phase 0 POC -> Phase 1 Core -> Phase 2 Terminals & Network -> Phase 3 Utilities & Automation -> Phase 4 Plugins, Auth & Updater -> Phase 5 Packaging & CI).
+    - Every phase MUST include concrete verification criteria (cargo test, cargo clippy, frontend typecheck, rust-anything golden diff where applicable, and platform smoke checks).
+
+operations:
+  apply:
+    guidance:
+      - Run `cargo test --workspace`, `cargo clippy --workspace --all-targets`, and frontend `npm run typecheck` before completing tasks.
+      - Verify pure protocol/algorithm crates against Electron DevKit golden test vectors (or `rust-anything` recordings) where applicable.
+  archive:
+    guidance:
+      - Sync delivered behavior into `openspec/specs/` and keep only durable architectural docs under `docs/`.
+      - Move completed changes into `openspec/changes/archive/` after verification passes.

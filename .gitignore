@@ -1,0 +1,8 @@
+.DS_Store
+Thumbs.db
+target/
+node_modules/
+dist/
+*.log
+.env
+.env.local
