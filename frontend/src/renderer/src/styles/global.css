@@ -1,0 +1,288 @@
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+/* 统一 border-box：height:100% 的面板若为 content-box，padding 会撑出视口导致
+   底部发送栏被裁剪（此前后多轮「发送栏看不到」的根因） */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  font-family: -apple-system, 'SF Pro Text', 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+  background: var(--dk-bg, #141414);
+  color: var(--dk-text-primary, #e4e7ed);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+:root {
+  /* 集中 mono 字体栈（含中文回退，diff/终端内容常含中文） */
+  --font-mono: Consolas, 'Courier New', 'Microsoft YaHei', monospace;
+}
+
+/*
+ * DevKit semantic tokens -> Element Plus variables。
+ * 具体颜色由 theme/applyUiTheme() 写入 --dk-*；业务组件只消费语义变量，
+ * 避免 UI 主题与 Element Plus 实现细节耦合。
+ * 选定的终端主题经 uiThemeFromTerminal() 派生为完整界面配色，同样走 applyUiTheme
+ * 写入 html 根节点，因此整个窗口（含传送到 body 的弹层）都跟随终端主题。
+ */
+html[data-ui-theme] {
+  --el-color-primary: var(--dk-primary);
+  --el-color-primary-light-3: color-mix(in srgb, var(--dk-primary) 70%, var(--dk-bg) 30%);
+  --el-color-primary-light-5: color-mix(in srgb, var(--dk-primary) 50%, var(--dk-bg) 50%);
+  --el-color-primary-light-7: color-mix(in srgb, var(--dk-primary) 30%, var(--dk-bg) 70%);
+  --el-color-primary-light-8: color-mix(in srgb, var(--dk-primary) 20%, var(--dk-bg) 80%);
+  --el-color-primary-light-9: color-mix(in srgb, var(--dk-primary) 12%, var(--dk-bg) 88%);
+  --el-color-primary-dark-2: color-mix(in srgb, var(--dk-primary) 82%, #000 18%);
+
+  --el-color-success: var(--dk-success);
+  --el-color-warning: var(--dk-warning);
+  --el-color-danger: var(--dk-danger);
+  --el-color-error: var(--dk-danger);
+  --el-color-info: var(--dk-info);
+
+  --el-bg-color: var(--dk-bg);
+  --el-bg-color-page: var(--dk-bg-page);
+  --el-bg-color-overlay: var(--dk-surface);
+
+  --el-fill-color: var(--dk-fill);
+  --el-fill-color-light: var(--dk-fill-light);
+  --el-fill-color-lighter: color-mix(in srgb, var(--dk-fill-light) 70%, var(--dk-bg) 30%);
+  --el-fill-color-extra-light: color-mix(in srgb, var(--dk-fill-light) 45%, var(--dk-bg) 55%);
+  --el-fill-color-dark: var(--dk-fill-dark);
+  --el-fill-color-darker: color-mix(in srgb, var(--dk-fill-dark) 78%, #000 22%);
+  --el-fill-color-blank: var(--dk-surface);
+
+  --el-text-color-primary: var(--dk-text-primary);
+  --el-text-color-regular: var(--dk-text-regular);
+  --el-text-color-secondary: var(--dk-text-secondary);
+  --el-text-color-placeholder: var(--dk-text-placeholder);
+  --el-text-color-disabled: color-mix(in srgb, var(--dk-text-placeholder) 70%, var(--dk-bg) 30%);
+
+  --el-border-color: var(--dk-border);
+  --el-border-color-light: var(--dk-border-light);
+  --el-border-color-lighter: var(--dk-border-lighter);
+  --el-border-color-extra-light: color-mix(in srgb, var(--dk-border-lighter) 62%, var(--dk-bg) 38%);
+  --el-border-color-dark: color-mix(in srgb, var(--dk-border) 78%, #000 22%);
+  --el-border-color-darker: color-mix(in srgb, var(--dk-border) 62%, #000 38%);
+
+  --el-border-radius-base: 6px;
+  --el-border-radius-small: 4px;
+  --el-mask-color: rgba(0, 0, 0, 0.55);
+  --el-mask-color-extra-light: rgba(0, 0, 0, 0.18);
+}
+
+/* diff 视图拖放落区悬停高亮（文本/文件夹/十六进制共用类名） */
+.drop-over {
+  outline: 2px dashed var(--el-color-primary);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--el-bg-color);
+}
+
+/* 标题栏版本信息弹层（el-popover 挂在 body 下，须全局样式） */
+.about-box {
+  font-size: 12px;
+  line-height: 1.9;
+}
+
+.about-box .about-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.about-box .about-ver {
+  color: var(--el-color-primary);
+}
+
+.about-box .about-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.about-box .about-row span:first-child {
+  color: var(--el-text-color-secondary);
+}
+
+.about-box .mono {
+  font-family: var(--font-mono);
+}
+
+.about-box .about-copy {
+  color: var(--el-text-color-secondary);
+}
+
+/*
+ * 内容区是一个四列网格：共享快捷命令栏 | 左成员 | 分隔条 | 右成员
+ * （首列只在两个终端分屏时才有内容，列宽由 App.vue 按分屏比例写入）。
+ * 所有打开的面板常驻为网格项（保住工具运行状态），由 data-slot 决定显隐与所在列：
+ * 合并/拆分只改落位，面板不换父节点、不重建实例。
+ */
+.app-body {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.tab-pages {
+  display: contents;
+}
+
+.tab-page {
+  position: relative;
+  /* 层叠上下文：面板内部任意 z-index 元素都被困在自己格内，不会盖住分隔条热区 */
+  z-index: 0;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tab-page[data-slot='hidden'] {
+  display: none;
+}
+
+.tab-page[data-slot='full'] {
+  grid-column: 1 / -1;
+}
+
+.tab-page[data-slot='left'] {
+  grid-column: 2;
+}
+
+.tab-page[data-slot='right'] {
+  grid-column: 4;
+}
+
+/* 共享快捷命令栏的发送目标（最后点进去的终端）：面板顶部亮一条主色线 */
+.show-term-target > .tab-pages > .tab-page.is-term-target::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  height: 2px;
+  background: var(--el-color-primary);
+  pointer-events: none;
+}
+
+/* 状态栏 */
+.app-status {
+  height: 26px;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-bg-color-page);
+  border-top: 1px solid var(--el-border-color-lighter);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+/* 面板通用 */
+.panel {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.panel-section {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: var(--el-bg-color);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.panel-section h3 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.panel-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 滚动条 */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--el-fill-color-dark);
+  border-radius: 5px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--el-border-color);
+}
+
+/* Layout shared by the two conversion workspaces. */
+.converter-page {
+  max-width: 1360px;
+  margin-inline: auto;
+  container-type: inline-size;
+  gap: 16px;
+}
+
+.converter-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.converter-head h1 { margin: 0; font-size: 20px; font-weight: 600; }
+.converter-head p { margin: 4px 0 0; font-size: 12px; color: var(--el-text-color-secondary); }
+.converter-split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; align-items: start; }
+.converter-split.equal { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.converter-split > .panel-section { min-width: 0; }
+.converter-row { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 8px; }
+.converter-row .el-button { margin: 0; }
+
+@container (max-width: 700px) {
+  .converter-split, .converter-split.equal { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Workbench chrome uses the visual reference palette for the default skin. */
+html[data-ui-theme="term-devkit-default"] :is(.app-shell, .el-overlay, .el-popper) {
+  --el-bg-color: #161a22;
+  --el-bg-color-page: #11141b;
+  --el-bg-color-overlay: #1c212b;
+  --el-fill-color-blank: #1c212b;
+  --el-fill-color-light: rgba(255, 255, 255, 0.055);
+  --el-fill-color-dark: rgba(255, 255, 255, 0.095);
+  --el-border-color: rgba(255, 255, 255, 0.15);
+  --el-border-color-light: rgba(255, 255, 255, 0.11);
+  --el-border-color-lighter: rgba(255, 255, 255, 0.085);
+  --el-text-color-primary: #e6ebf4;
+  --el-text-color-regular: #d7dfed;
+  --el-text-color-secondary: #94a1b8;
+  --el-color-primary: #4f8cff;
+}

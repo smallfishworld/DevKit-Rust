@@ -1,0 +1,199 @@
+pub mod codec;
+pub mod config_store;
+pub mod local_terminal;
+pub mod serial;
+pub mod settings;
+pub mod stub_services;
+
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolInvokeRequest {
+    pub tool: String,
+    pub action: String,
+    pub panel_id: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolEvent {
+    pub tool: String,
+    pub panel_id: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub payload: Value,
+}
+
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: ToolEvent);
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait ToolService: Send + Sync {
+    fn invoke<'a>(
+        &'a self,
+        panel_id: &'a str,
+        action: &'a str,
+        payload: Value,
+    ) -> BoxFuture<'a, Result<Value>>;
+
+    fn dispose<'a>(&'a self, _panel_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub struct ServiceRegistry {
+    services: HashMap<String, Arc<dyn ToolService>>,
+}
+
+impl ServiceRegistry {
+    pub fn new(sink: Arc<dyn EventSink>) -> Self {
+        let store = Arc::new(config_store::ConfigStore::default_location());
+        let mut services: HashMap<String, Arc<dyn ToolService>> = HashMap::new();
+        services.insert("settings".into(), Arc::new(settings::SettingsService::new(store.clone())));
+        services.insert("codec".into(), Arc::new(codec::CodecService));
+        services.insert(
+            "local-terminal".into(),
+            Arc::new(local_terminal::LocalTerminalService::new(sink.clone(), store.clone())),
+        );
+        services.insert(
+            "serial".into(),
+            Arc::new(serial::SerialService::new(sink.clone(), store.clone())),
+        );
+        services.insert(
+            "quickcmds".into(),
+            Arc::new(stub_services::QuickCmdsService::new(store.clone())),
+        );
+        services.insert("diff".into(), Arc::new(stub_services::DiffService));
+        services.insert("plugins".into(), Arc::new(stub_services::PluginsService));
+        services.insert("app-updates".into(), Arc::new(stub_services::AppUpdatesService));
+        Self { services }
+    }
+
+    pub async fn invoke(&self, req: ToolInvokeRequest) -> Result<Value> {
+        let Some(service) = self.services.get(&req.tool) else {
+            if req.action == "dispose" {
+                return Ok(Value::Bool(true));
+            }
+            return Err(anyhow!("未知工具服务: {}", req.tool));
+        };
+        if req.action == "dispose" {
+            if req.tool == "app-updates" {
+                return Err(anyhow!("无法从面板关闭应用更新服务"));
+            }
+            service.dispose(&req.panel_id).await?;
+            return Ok(Value::Bool(true));
+        }
+        service.invoke(&req.panel_id, &req.action, req.payload).await
+    }
+
+    pub async fn dispose_all(&self) {
+        for service in self.services.values() {
+            let _ = service.dispose("*").await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct NoopSink;
+    impl EventSink for NoopSink {
+        fn emit(&self, _event: ToolEvent) {}
+    }
+
+    #[tokio::test]
+    async fn routes_mvp_services_end_to_end() {
+        let reg = ServiceRegistry::new(Arc::new(NoopSink));
+
+        let gbk = reg
+            .invoke(ToolInvokeRequest {
+                tool: "codec".into(),
+                action: "gbk:encode".into(),
+                panel_id: "p1".into(),
+                payload: json!({ "text": "中文" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(gbk["bytes"], 4);
+
+        let diff = reg
+            .invoke(ToolInvokeRequest {
+                tool: "diff".into(),
+                action: "text".into(),
+                panel_id: "p2".into(),
+                payload: json!({ "left": "a\nb\n", "right": "a\nc\n" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(diff["added"], 1);
+        assert_eq!(diff["removed"], 1);
+
+        let term = reg
+            .invoke(ToolInvokeRequest {
+                tool: "local-terminal".into(),
+                action: "attach".into(),
+                panel_id: "t1".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert!(term["profiles"].is_array());
+
+        let ports = reg
+            .invoke(ToolInvokeRequest {
+                tool: "serial".into(),
+                action: "list".into(),
+                panel_id: "s1".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert!(ports.is_array());
+
+        let snap = reg
+            .invoke(ToolInvokeRequest {
+                tool: "plugins".into(),
+                action: "snapshot".into(),
+                panel_id: "app".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert!(snap["plugins"].is_array());
+
+        let upd = reg
+            .invoke(ToolInvokeRequest {
+                tool: "app-updates".into(),
+                action: "state".into(),
+                panel_id: "app".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert_eq!(upd["phase"], "idle");
+
+        let disposed = reg
+            .invoke(ToolInvokeRequest {
+                tool: "calc".into(),
+                action: "dispose".into(),
+                panel_id: "c1".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert_eq!(disposed, Value::Bool(true));
+    }
+}

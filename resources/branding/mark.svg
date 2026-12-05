@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 208">
+  <title>DevKit DK Monogram</title>
+  <defs>
+    <linearGradient id="brand-gradient" x1="8" y1="104" x2="248" y2="104" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6173FF"/>
+      <stop offset="0.52" stop-color="#7D62FC"/>
+      <stop offset="1" stop-color="#9852FA"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#brand-gradient)" fill-rule="evenodd" d="M20 8H64C99 8 128 27 147 57L191 13Q196 8 203 8H238Q248 8 248 18Q248 22 244 26L166 104L244 182Q248 186 248 190Q248 200 238 200H203Q196 200 191 195L147 151C128 181 99 200 64 200H20Q8 200 8 188V20Q8 8 20 8ZM52 54V154H64C93 154 117 132 117 104C117 76 93 54 64 54Z"/>
+</svg>

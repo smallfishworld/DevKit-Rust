@@ -2,27 +2,37 @@
 
 嵌入式开发套件 [DevKit](https://github.com/smallfishworld/DevKit) 的 Rust 重构版本，基于 **Tauri v2 + Rust Cargo Workspace + Vue 3 / Element Plus / xterm.js** 构建。
 
-## 当前阶段
+## 当前阶段：MVP v0.1.0 已可编译运行
 
-仓库目前处于 **OpenSpec 需求、架构设计与实施规划阶段**（尚未进入代码实现）。
+- **单文件 Release 二进制**：~11 MB（内嵌全部 16 个懒加载 Vue 前端面板，较 Electron 版 ~104 MB 瘦身约 90%）。
+- **已打通核心链路**：
+  - Tauri v2 桌面壳 + 统一 `tool_invoke` 单通道 IPC + `tauri-bridge.ts` 前端无痛复用；
+  - `devkit-core` 核心算法层（`vtguard`、`logtext`、`codec`、`diff_engine`、`log_index`、`plugin_contract`）；
+  - `devkit-services` 首批 MVP 后端服务（`settings` 持久化/双语/主题、`codec` GBK、`diff` 文本对比、`local-terminal` `portable-pty` 真实本地终端、`serial` `serialport` 串口枚举与收发、`quickcmds` 快捷命令、`plugins`/`app-updates` 基础契约）；
+  - `src-tauri` 内置 `auth_poc_cookies_for_url`（Tauri v2 原生 `cookies_for_url` 验证接口）。
 
-核心规划文档均位于 [`openspec/changes/bootstrap-devkit-rust/`](./openspec/changes/bootstrap-devkit-rust/)：
+## 快速构建与验证
+
+```bash
+# 1. 前端类型检查与生产构建
+npm --prefix frontend install
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
+
+# 2. Rust Workspace 测试与严格 Lint
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. 构建并运行桌面端
+cargo build --release -p devkit
+./target/release/devkit
+```
+
+## OpenSpec 规划文档
+
+完整需求、架构设计与后续阶段任务见 [`openspec/changes/bootstrap-devkit-rust/`](./openspec/changes/bootstrap-devkit-rust/)：
 
 - **变更提案**：[proposal.md](./openspec/changes/bootstrap-devkit-rust/proposal.md)
 - **架构设计**：[design.md](./openspec/changes/bootstrap-devkit-rust/design.md)
 - **分阶段实施计划**：[tasks.md](./openspec/changes/bootstrap-devkit-rust/tasks.md)
-- **10 个能力域需求规格**：[`openspec/changes/bootstrap-devkit-rust/specs/`](./openspec/changes/bootstrap-devkit-rust/specs/)
-  - `workbench` — 跨平台离线工作台、分屏、拆窗、双语、换肤与品牌
-  - `serial-terminal` — 串口终端、回滚保护、后台采集、磁盘历史与文件传输
-  - `ssh-and-local-terminals` — SSH 与本地 PTY 终端
-  - `sftp-and-log-viewer` — SFTP 双栏文件管理与超大日志流式查看器
-  - `network-services` — TFTP、TCP/UDP 调试与多串口 TCP 桥接
-  - `terminal-command-macros` — 跨终端快捷命令宏
-  - `developer-utilities` — 计算器、编码、大小端、时间戳、Diff 与高 DPI 取色
-  - `desktop-automation` — Windows 原生键鼠测试与桌面键鼠宏
-  - `device-plugins` — 重构版设备插件系统（`rquickjs`）与托管认证（Tauri `cookies_for_url`）
-  - `app-updates` — 重构版双模式自动更新（安装版 `tauri-plugin-updater` + 便携版纯 Rust 更新器）
-
-## 下一步
-
-评审确认 OpenSpec 规划后，即可按 `tasks.md` 从 **Phase 0（骨架与双高危 POC）** 开始实施。
+- **10 个能力域规格**：[`openspec/changes/bootstrap-devkit-rust/specs/`](./openspec/changes/bootstrap-devkit-rust/specs/)

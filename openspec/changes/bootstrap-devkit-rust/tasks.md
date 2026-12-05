@@ -2,9 +2,9 @@
 
 ## 1. Phase 0: 仓库骨架、Tauri 桥接与关键技术 POC
 
-- [ ] 1.1 初始化 Cargo Workspace（`devkit-core`、`devkit-services`、`devkit-plugins`、`devkit-updater`、`src-tauri`）与 `frontend/`（Vite + Vue 3.5 + TS + Element Plus + Pinia + xterm.js），验证 `cargo check --workspace` 与 `npm run typecheck` 通过
-- [ ] 1.2 实现统一 IPC 契约：Rust 侧 `ToolService` trait、服务注册表、`tool_invoke` Command 与定向事件/Channel 路由，前端侧 `src/platform/bridge.ts` 实现 `window.api` 与拖放路径适配，并通过端到端 ping/dispose 冒烟测试
-- [ ] 1.3 迁移工作台基础壳：无边框自绘标题栏、工具箱首页、多标签管理、暗色/多主题换肤、双语实时切换（`zh-CN`/`en`）、配置持久化与跨平台工具注册表裁剪（非 Windows 跳过 Windows 专属项），验证离线冷启动与多平台构建检查通过
+- [x] 1.1 初始化 Cargo Workspace（`devkit-core`、`devkit-services`、`devkit-plugins`、`devkit-updater`、`src-tauri`）与 `frontend/`（Vite + Vue 3.5 + TS + Element Plus + Pinia + xterm.js），验证 `cargo check --workspace` 与 `npm run typecheck` 通过
+- [x] 1.2 实现统一 IPC 契约：Rust 侧 `ToolService` trait、服务注册表、`tool_invoke` Command 与定向事件/Channel 路由，前端侧 `src/platform/bridge.ts` 实现 `window.api` 与拖放路径适配，并通过端到端 ping/dispose 冒烟测试
+- [x] 1.3 迁移工作台基础壳：无边框自绘标题栏、工具箱首页、多标签管理、暗色/多主题换肤、双语实时切换（`zh-CN`/`en`）、配置持久化与跨平台工具注册表裁剪（非 Windows 跳过 Windows 专属项），验证离线冷启动与多平台构建检查通过
 - [ ] 1.4 完成高危 POC #1（托管认证 Cookie 提取）：验证 Tauri v2（`>= 2.4.0`）`WebviewWindowBuilder::data_directory` 独立分区登录窗 + `cookies_for_url` 读取含 `HttpOnly`/`Secure` Cookie + `reqwest` 代发同源请求，记录窗口关闭后的 Cookie 保活方案结论
 - [ ] 1.5 完成高危 POC #2（Windows 原生能力）：在 Windows 上验证 `windows` crate 实现 `SetWindowsHookExW` 低级键鼠捕获、`SendInput` 注入自检与高 DPI 多屏物理像素截屏采样，确认无坐标偏移且退出必释放按键状态
 
@@ -13,7 +13,7 @@
 - [ ] 2.1 迁移终端清洗与流控算法（`vtguard`、`logtext`、`terminal_stream` 含 OutputWindow ACK 水位与 LogFormatter），对照原 DevKit `vtguard-test`/`logtext-test`/`termflow-test`/`terminal-test` 用例及 `rust-anything` 录制样本验证 100% 字节级等价（`cargo test -p devkit-core`）
 - [ ] 2.2 迁移串口与桥接协议状态机（`ymodem`、`zmodem`、`bridge_proto` 含 Telnet IAC 与 JSON 行协议），以原测试向量验证全部正常/异常帧与转义边界通过 `cargo test -p devkit-core`
 - [ ] 2.3 迁移工程算法引擎（`diff_engine` 文本/十六进制/文件夹对比与大结果截断、`log_index` 稀疏字节索引/UTF-8/GBK/GB18030/UTF-16 换行与 `\r\r\n` 剥离/布尔与正则查询编译、`macro_codec` 含 MobaXterm 解析、`hexutil`、程序员计算器与大小端/时间戳算法），通过全量单元测试与黄金向量对拍
-- [ ] 2.4 实现 API v2 插件契约校验 crate 模块（`plugin_contract`：Manifest/SemVer/`minHostVersion`/入口越界校验、配置 Schema 与 `x-visibleWhen` 条件显隐及对象数组校验），对照原 `plugin-sdk-v2-test` 全部用例验证通过
+- [x] 2.4 实现 API v2 插件契约校验 crate 模块（`plugin_contract`：Manifest/SemVer/`minHostVersion`/入口越界校验、配置 Schema 与 `x-visibleWhen` 条件显隐及对象数组校验），对照原 `plugin-sdk-v2-test` 全部用例验证通过
 
 ## 3. Phase 2: 核心通信、终端、网络与大日志服务
 
