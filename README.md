@@ -1,38 +1,42 @@
 # DevKit-Rust
 
+**中文** | [English](./README.en.md)
+
 嵌入式开发套件 [DevKit](https://github.com/smallfishworld/DevKit) 的 Rust 重构版本，基于 **Tauri v2 + Rust Cargo Workspace + Vue 3 / Element Plus / xterm.js** 构建。
 
-## 当前阶段：MVP v0.1.0 已可编译运行
+## 分级平台支持策略
 
-- **单文件 Release 二进制**：~11 MB（内嵌全部 16 个懒加载 Vue 前端面板，较 Electron 版 ~104 MB 瘦身约 90%）。
-- **已打通核心链路**：
-  - Tauri v2 桌面壳 + 统一 `tool_invoke` 单通道 IPC + `tauri-bridge.ts` 前端无痛复用；
-  - `devkit-core` 核心算法层（`vtguard`、`logtext`、`codec`、`diff_engine`、`log_index`、`plugin_contract`）；
-  - `devkit-services` 首批 MVP 后端服务（`settings` 持久化/双语/主题、`codec` GBK、`diff` 文本对比、`local-terminal` `portable-pty` 真实本地终端、`serial` `serialport` 串口枚举与收发、`quickcmds` 快捷命令、`plugins`/`app-updates` 基础契约）；
-  - `src-tauri` 内置 `auth_poc_cookies_for_url`（Tauri v2 原生 `cookies_for_url` 验证接口）。
+- **Tier 1 — Windows x64**：完整支持全部 16 个内置工具（含 Windows 原生键鼠宏、键鼠测试、高 DPI 物理像素取色）与双模式应用内自动更新（安装版 `tauri-plugin-updater` + 便携版纯 Rust 原子替换/回滚更新器）。
+- **Tier 2 — macOS（Apple Silicon）& Linux（x64）**：支持全部 13 个跨平台核心工具（串口、SSH、本地 PTY 终端、SFTP、超大日志查看器、TFTP、TCP/UDP 网络助手、8 路串口↔TCP 桥接、Diff、程序员计算器、编码、大小端、时间戳、设备插件），自动隐藏 Windows 专属工具，更新引导前往 GitHub Release 下载。
+
+## 仓库分层架构
+
+- `frontend/`：复用自 DevKit 的 Vue 3.5 + TypeScript + Element Plus + Pinia + xterm.js 前端，经 `src/platform/tauri-bridge.ts` 对接 Tauri v2
+- `crates/devkit-core/`：纯同步/无状态协议与算法核心（`vtguard`、`logtext`、`terminal_stream`、`transfer`、`bridge_proto`、`diff_engine`、`log_index`、`hexutil`、`macro_codec`、`plugin_contract`）
+- `crates/devkit-services/`：异步 Tokio 后端服务层（`serial`、`ssh`、`sftp`、`local-terminal`、`logviewer`、`net`、`tftp`、`bridge`、`diff`、`codec`、`settings`、`quickcmds`、`win_native`）
+- `crates/devkit-plugins/`：内嵌 `rquickjs` 沙箱插件运行时、跨传输 `StreamHub` 租约与口令脱敏、基于 Tauri `cookies_for_url` 的 `auth.session` 托管认证、`notify` 热重载与扩展源 v2 治理
+- `crates/devkit-updater/`：便携版纯 Rust 更新器（403/429 发布页回退、官方直连测速与镜像切换、Range 断点续传、SHA-256 校验、用户文件保护与失败自动回滚）
+- `crates/src-tauri/`：Tauri v2 桌面壳、统一 `tool_invoke` 命令与原生 `TauriCookieProvider`
 
 ## 快速构建与验证
 
 ```bash
 # 1. 前端类型检查与生产构建
-npm --prefix frontend install
+npm --prefix frontend ci
 npm --prefix frontend run typecheck
 npm --prefix frontend run build
 
-# 2. Rust Workspace 测试与严格 Lint
+# 2. Rust 全量测试与严格 Lint
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 3. 构建并运行桌面端
+# 3. 构建并运行 Release 桌面端
 cargo build --release -p devkit
 ./target/release/devkit
 ```
 
-## OpenSpec 规划文档
+## 文档入口
 
-完整需求、架构设计与后续阶段任务见 [`openspec/changes/bootstrap-devkit-rust/`](./openspec/changes/bootstrap-devkit-rust/)：
-
-- **变更提案**：[proposal.md](./openspec/changes/bootstrap-devkit-rust/proposal.md)
-- **架构设计**：[design.md](./openspec/changes/bootstrap-devkit-rust/design.md)
-- **分阶段实施计划**：[tasks.md](./openspec/changes/bootstrap-devkit-rust/tasks.md)
-- **10 个能力域规格**：[`openspec/changes/bootstrap-devkit-rust/specs/`](./openspec/changes/bootstrap-devkit-rust/specs/)
+- 长期架构设计：[docs/architecture.md](./docs/architecture.md)
+- AI 与开发者协作守则：[AGENTS.md](./AGENTS.md)
+- OpenSpec 需求与规划：[openspec/changes/bootstrap-devkit-rust/](./openspec/changes/bootstrap-devkit-rust/)

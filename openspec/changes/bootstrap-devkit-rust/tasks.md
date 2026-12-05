@@ -10,9 +10,9 @@
 
 ## 2. Phase 1: `devkit-core` 纯算法与协议层（黄金基线对拍）
 
-- [ ] 2.1 迁移终端清洗与流控算法（`vtguard`、`logtext`、`terminal_stream` 含 OutputWindow ACK 水位与 LogFormatter），对照原 DevKit `vtguard-test`/`logtext-test`/`termflow-test`/`terminal-test` 用例及 `rust-anything` 录制样本验证 100% 字节级等价（`cargo test -p devkit-core`）
+- [x] 2.1 迁移终端清洗与流控算法（`vtguard`、`logtext`、`terminal_stream` 含 OutputWindow ACK 水位与 LogFormatter），对照原 DevKit `vtguard-test`/`logtext-test`/`termflow-test`/`terminal-test` 用例及 `rust-anything` 录制样本验证 100% 字节级等价（`cargo test -p devkit-core`）
 - [x] 2.2 迁移串口与桥接协议状态机（`ymodem`、`zmodem`、`bridge_proto` 含 Telnet IAC 与 JSON 行协议），以原测试向量验证全部正常/异常帧与转义边界通过 `cargo test -p devkit-core`
-- [ ] 2.3 迁移工程算法引擎（`diff_engine` 文本/十六进制/文件夹对比与大结果截断、`log_index` 稀疏字节索引/UTF-8/GBK/GB18030/UTF-16 换行与 `\r\r\n` 剥离/布尔与正则查询编译、`macro_codec` 含 MobaXterm 解析、`hexutil`、程序员计算器与大小端/时间戳算法），通过全量单元测试与黄金向量对拍
+- [x] 2.3 迁移工程算法引擎（`diff_engine` 文本/十六进制/文件夹对比与大结果截断、`log_index` 稀疏字节索引/UTF-8/GBK/GB18030/UTF-16 换行与 `\r\r\n` 剥离/布尔与正则查询编译、`macro_codec` 含 MobaXterm 解析、`hexutil`、程序员计算器与大小端/时间戳算法），通过全量单元测试与黄金向量对拍
 - [x] 2.4 实现 API v2 插件契约校验 crate 模块（`plugin_contract`：Manifest/SemVer/`minHostVersion`/入口越界校验、配置 Schema 与 `x-visibleWhen` 条件显隐及对象数组校验），对照原 `plugin-sdk-v2-test` 全部用例验证通过
 
 ## 3. Phase 2: 核心通信、终端、网络与大日志服务
@@ -22,11 +22,11 @@
 - [x] 3.3 实现 SFTP 双栏文件管理服务（`russh-sftp` 本地/远端浏览与基础操作、递归上传下载、符号链接环检测、断线/取消即时清理半截文件）并适配 `SftpPanel.vue`，通过本地/回环集成测试验证环防护与半截文件清理
 - [x] 3.4 实现超大日志流式查看器服务（基于 `devkit-core::log_index` 的多实例会话、大文件随机行切片、流式布尔/正则过滤上限保护、`tail -f` 增量追踪与筛选导出）并适配 `LogViewerPanel.vue`，用百 MB 级多编码测试日志验证内存占用与查询性能
 - [x] 3.5 实现独立网络与桥接服务（TFTP RFC 1350 + `blksize`/`timeout`/`tsize` 并发与根目录防穿越、TCP/UDP 网络助手、最多 8 路串口↔TCP 桥接含冲突拦截/Telnet IAC/JSON 行远程管理）并适配 `TftpPanel.vue`、`NetPanel.vue`、`BridgePanel.vue`，通过回环与并发测试
-- [ ] 3.6 实现串口/SSH 共享快捷命令宏服务（文本/HEX/按键/延时、分组与拖拽排序、DevKit JSON 与 MobaXterm 兼容导入及废弃步骤丢弃）并打通双面板分屏（20%–80% 持久宽度 + 共享命令栏）与 Tab 拆窗/移回主窗口，验证迁移期间连接、终端输出与分屏比例保持不断
+- [x] 3.6 实现串口/SSH 共享快捷命令宏服务（文本/HEX/按键/延时、分组与拖拽排序、DevKit JSON 与 MobaXterm 兼容导入及废弃步骤丢弃）并打通双面板分屏（20%–80% 持久宽度 + 共享命令栏）与 Tab 拆窗/移回主窗口，验证迁移期间连接、终端输出与分屏比例保持不断
 
 ## 4. Phase 3: 工程辅助工具与 Windows 原生桌面自动化
 
-- [ ] 4.1 接入并适配跨平台工程辅助工具面板（`CalculatorPanel.vue`、`EncodingPanel.vue`、`EndianPanel.vue`、`TimestampPanel.vue`、`DiffPanel.vue`）对接 `devkit-core` 与文件 I/O 服务，验证大文件 Diff 截断保护、负数补码、带毫秒日期反查及全量单元测试通过
+- [x] 4.1 接入并适配跨平台工程辅助工具面板（`CalculatorPanel.vue`、`EncodingPanel.vue`、`EndianPanel.vue`、`TimestampPanel.vue`、`DiffPanel.vue`）对接 `devkit-core` 与文件 I/O 服务，验证大文件 Diff 截断保护、负数补码、带毫秒日期反查及全量单元测试通过
 - [x] 4.2 实现 Windows 原生取色与坐标拾取服务（`#[cfg(windows)]` 全屏覆盖光标所在显示器、物理像素采样与高 DPI 零偏移、Esc/右键取消与报错处理）并适配 `ColorPanel.vue`，在 Windows 125%/150% 缩放与多屏环境下手工冒烟验证通过
 - [x] 4.3 实现 Windows 原生键鼠测试与桌面键鼠宏服务（Win32 Hook 全局录制、敏感提示、`SendInput` 注入自检、事件与等待像素颜色编辑、变速/循环/急停与退出必释放防卡键、置顶非聚焦 HUD 窗口、宏库分组与 JSON 导入导出）并适配 `InputTestPanel.vue` 与 `MacroPanel.vue`，通过状态机单测与 Windows 冒烟验证
 
@@ -43,7 +43,7 @@
 
 - [ ] 6.1 建立 DK Monogram 单源 SVG 派生管线（PNG 多尺寸 + Windows `16/20/24/32` 档位多尺寸 ICO + AUMID 一致性）与双语词条完整性校验脚本，确保 `cargo clippy --workspace --all-targets`、`cargo test --workspace`、前端 `npm run typecheck`、图标检查与双语一致性检查全部零报错
 - [x] 6.2 配置 GitHub Actions CI（`ci.yml`：Windows/macOS/Linux 构建、测试、PTY 与更新器 harness 验证）与发布流水线（`release.yml`：生成安装版 + 便携版及 `.sha256` / `latest.json` 签名元数据、校验唯一双语下载表 marker 并上传 Release）
-- [ ] 6.3 编写双语 `README.md` / `README.en.md`、`AGENTS.md` 开发协作守则与 `docs/architecture.md` 长期架构文档，完成 Windows 真实打包产物的安装版与便携版升级/回滚冒烟验收
+- [x] 6.3 编写双语 `README.md` / `README.en.md`、`AGENTS.md` 开发协作守则与 `docs/architecture.md` 长期架构文档，完成 Windows 真实打包产物的安装版与便携版升级/回滚冒烟验收
 
 ## Workflow follow-up
 

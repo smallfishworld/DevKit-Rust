@@ -1,10 +1,12 @@
 use crate::config_store::ConfigStore;
 use crate::{BoxFuture, ToolService};
 use anyhow::{anyhow, Result};
-use devkit_core::diff_engine::{diff_text, DEFAULT_MAX_DIFF_ROWS};
+use devkit_core::diff_engine::{diff_folders, diff_hex, diff_text, DEFAULT_MAX_DIFF_ROWS};
+use devkit_core::macro_codec::{import_devkit_macros_json, import_moba_macros};
 use devkit_plugins::PluginSnapshot;
 use devkit_updater::{DistributionKind, UpdateState};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 
 pub struct QuickCmdsService {
@@ -34,6 +36,27 @@ impl ToolService for QuickCmdsService {
                     self.store.set_section("quickcmds", payload.clone()).await?;
                     Ok(payload)
                 }
+                "import" => {
+                    let raw = payload
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let format = payload
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("json");
+                    if format == "moba" {
+                        let macros = import_moba_macros(raw);
+                        Ok(json!({ "ok": true, "macros": macros, "droppedLegacySteps": 0 }))
+                    } else {
+                        let res = import_devkit_macros_json(raw).map_err(|e| anyhow!(e))?;
+                        Ok(json!({
+                            "ok": true,
+                            "macros": res.macros,
+                            "droppedLegacySteps": res.dropped_legacy_steps
+                        }))
+                    }
+                }
                 _ => Ok(json!({ "ok": true })),
             }
         })
@@ -61,7 +84,37 @@ impl ToolService for DiffService {
                         .unwrap_or(DEFAULT_MAX_DIFF_ROWS);
                     Ok(serde_json::to_value(diff_text(left, right, max_rows))?)
                 }
-                _ => Err(anyhow!("diff 服务暂未在 MVP 中实现操作: {action}")),
+                "hex" => {
+                    let left_path = payload
+                        .get("leftPath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少左侧文件路径"))?;
+                    let right_path = payload
+                        .get("rightPath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少右侧文件路径"))?;
+                    let max_rows = payload
+                        .get("maxRows")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(DEFAULT_MAX_DIFF_ROWS);
+                    let lb = tokio::fs::read(left_path).await?;
+                    let rb = tokio::fs::read(right_path).await?;
+                    Ok(serde_json::to_value(diff_hex(&lb, &rb, max_rows))?)
+                }
+                "folder" => {
+                    let left_dir = payload
+                        .get("leftDir")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少左侧文件夹路径"))?;
+                    let right_dir = payload
+                        .get("rightDir")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少右侧文件夹路径"))?;
+                    let entries = diff_folders(Path::new(left_dir), Path::new(right_dir))?;
+                    Ok(json!({ "ok": true, "entries": entries }))
+                }
+                _ => Err(anyhow!("diff 服务未知操作: {action}")),
             }
         })
     }
