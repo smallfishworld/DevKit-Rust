@@ -49,9 +49,9 @@ struct AppState {
 #[derive(Serialize)]
 struct WinInfo {
     version: String,
-    electron: String,
-    chrome: String,
-    node: String,
+    tauri: String,
+    webview: String,
+    rust: String,
     platform: String,
 }
 
@@ -69,18 +69,18 @@ async fn tool_invoke(
 
 #[tauri::command]
 fn win_info() -> WinInfo {
-    let platform = if cfg!(target_os = "windows") {
-        "win32"
+    let (platform, webview) = if cfg!(target_os = "windows") {
+        ("win32", "WebView2")
     } else if cfg!(target_os = "macos") {
-        "darwin"
+        ("darwin", "WKWebView")
     } else {
-        "linux"
+        ("linux", "WebKitGTK")
     };
     WinInfo {
         version: env!("CARGO_PKG_VERSION").into(),
-        electron: format!("tauri-{}", tauri::VERSION),
-        chrome: "system-webview".into(),
-        node: "rust".into(),
+        tauri: tauri::VERSION.into(),
+        webview: webview.into(),
+        rust: format!("{} ({})", env!("DEVKIT_RUSTC_VERSION"), std::env::consts::ARCH),
         platform: platform.into(),
     }
 }

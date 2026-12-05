@@ -183,7 +183,7 @@ function compFor(toolId: string) {
 }
 
 // ---------- 自绘标题栏（无边框窗口） ----------
-const winInfo = ref<WinInfo>({ version: '', electron: '', chrome: '', node: '', platform: window.api?.platform ?? 'win32' })
+const winInfo = ref<WinInfo>({ version: '', tauri: '', webview: '', rust: '', platform: window.api?.platform ?? 'win32' })
 const maximized = ref(false)
 
 // 模板里拿不到 window 全局，经 setup 暴露
@@ -227,9 +227,9 @@ onMounted(() => {
           <div class="about-name">{{ t('shell.suite') }}</div>
           <div class="about-ver">{{ t('shell.version', { version: winInfo.version || '…' }) }}</div>
           <el-divider style="margin: 10px 0" />
-          <div class="about-row"><span>Electron</span><span class="mono">{{ winInfo.electron }}</span></div>
-          <div class="about-row"><span>Chromium</span><span class="mono">{{ winInfo.chrome }}</span></div>
-          <div class="about-row"><span>Node.js</span><span class="mono">{{ winInfo.node }}</span></div>
+          <div class="about-row"><span>Tauri</span><span class="mono">{{ winInfo.tauri }}</span></div>
+          <div class="about-row"><span>WebView</span><span class="mono">{{ winInfo.webview }}</span></div>
+          <div class="about-row"><span>Rust</span><span class="mono">{{ winInfo.rust }}</span></div>
           <el-divider style="margin: 10px 0" />
           <div class="about-update-row">
             <span class="about-copy" :class="{ 'is-highlight': hasUpdateHighlight }">{{ aboutUpdateHint }}</span>

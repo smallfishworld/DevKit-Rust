@@ -99,10 +99,10 @@ export const api = {
     info(): Promise<WinInfo> {
       if (!isTauriRuntime()) {
         return Promise.resolve({
-          version: '0.1.0-mvp',
-          electron: 'tauri-2',
-          chrome: 'webview',
-          node: 'rust',
+          version: '0.1.0',
+          tauri: '2.x',
+          webview: 'WebView',
+          rust: 'Rust',
           platform: detectPlatform()
         })
       }

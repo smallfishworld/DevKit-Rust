@@ -51,9 +51,9 @@ export interface DevKitApi {
 /** 应用运行时版本信息（标题栏图标点击展示） */
 export interface WinInfo {
   version: string
-  electron: string
-  chrome: string
-  node: string
+  tauri: string
+  webview: string
+  rust: string
   platform: string
 }
 
