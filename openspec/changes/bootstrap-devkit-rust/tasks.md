@@ -18,8 +18,8 @@
 ## 3. Phase 2: 核心通信、终端、网络与大日志服务
 
 - [ ] 3.1 实现串口服务（`serialport` 专用收发线程、`tx_broker` 发送仲裁、`secret_redactor` 跨批口令脱敏、YMODEM/ZMODEM 进度与取消、12 个月默认日志保留清理、系统防休眠与休眠/唤醒审计标记、顶部连接参数预设）并适配复用 `SerialPanel.vue`，验证串口收发、清屏边界、20 万行彩色回滚与按需磁盘历史测试全部通过
-- [ ] 3.2 实现 SSH 与本地终端服务（`russh` 密码/私钥连接与 `keyring` 安全凭据存储/明文提示回退、`portable-pty` 多 Shell Profile 枚举与清理、终端尺寸同步、ACK 背压与磁盘历史）并适配 `SshPanel.vue` 与 `LocalTerminalPanel.vue`，通过 PTY 冒烟与断线清理测试
-- [ ] 3.3 实现 SFTP 双栏文件管理服务（`russh-sftp` 本地/远端浏览与基础操作、递归上传下载、符号链接环检测、断线/取消即时清理半截文件）并适配 `SftpPanel.vue`，通过本地/回环集成测试验证环防护与半截文件清理
+- [x] 3.2 实现 SSH 与本地终端服务（`russh` 密码/私钥连接与 `keyring` 安全凭据存储/明文提示回退、`portable-pty` 多 Shell Profile 枚举与清理、终端尺寸同步、ACK 背压与磁盘历史）并适配 `SshPanel.vue` 与 `LocalTerminalPanel.vue`，通过 PTY 冒烟与断线清理测试
+- [x] 3.3 实现 SFTP 双栏文件管理服务（`russh-sftp` 本地/远端浏览与基础操作、递归上传下载、符号链接环检测、断线/取消即时清理半截文件）并适配 `SftpPanel.vue`，通过本地/回环集成测试验证环防护与半截文件清理
 - [x] 3.4 实现超大日志流式查看器服务（基于 `devkit-core::log_index` 的多实例会话、大文件随机行切片、流式布尔/正则过滤上限保护、`tail -f` 增量追踪与筛选导出）并适配 `LogViewerPanel.vue`，用百 MB 级多编码测试日志验证内存占用与查询性能
 - [x] 3.5 实现独立网络与桥接服务（TFTP RFC 1350 + `blksize`/`timeout`/`tsize` 并发与根目录防穿越、TCP/UDP 网络助手、最多 8 路串口↔TCP 桥接含冲突拦截/Telnet IAC/JSON 行远程管理）并适配 `TftpPanel.vue`、`NetPanel.vue`、`BridgePanel.vue`，通过回环与并发测试
 - [ ] 3.6 实现串口/SSH 共享快捷命令宏服务（文本/HEX/按键/延时、分组与拖拽排序、DevKit JSON 与 MobaXterm 兼容导入及废弃步骤丢弃）并打通双面板分屏（20%–80% 持久宽度 + 共享命令栏）与 Tab 拆窗/移回主窗口，验证迁移期间连接、终端输出与分屏比例保持不断
@@ -27,8 +27,8 @@
 ## 4. Phase 3: 工程辅助工具与 Windows 原生桌面自动化
 
 - [ ] 4.1 接入并适配跨平台工程辅助工具面板（`CalculatorPanel.vue`、`EncodingPanel.vue`、`EndianPanel.vue`、`TimestampPanel.vue`、`DiffPanel.vue`）对接 `devkit-core` 与文件 I/O 服务，验证大文件 Diff 截断保护、负数补码、带毫秒日期反查及全量单元测试通过
-- [ ] 4.2 实现 Windows 原生取色与坐标拾取服务（`#[cfg(windows)]` 全屏覆盖光标所在显示器、物理像素采样与高 DPI 零偏移、Esc/右键取消与报错处理）并适配 `ColorPanel.vue`，在 Windows 125%/150% 缩放与多屏环境下手工冒烟验证通过
-- [ ] 4.3 实现 Windows 原生键鼠测试与桌面键鼠宏服务（Win32 Hook 全局录制、敏感提示、`SendInput` 注入自检、事件与等待像素颜色编辑、变速/循环/急停与退出必释放防卡键、置顶非聚焦 HUD 窗口、宏库分组与 JSON 导入导出）并适配 `InputTestPanel.vue` 与 `MacroPanel.vue`，通过状态机单测与 Windows 冒烟验证
+- [x] 4.2 实现 Windows 原生取色与坐标拾取服务（`#[cfg(windows)]` 全屏覆盖光标所在显示器、物理像素采样与高 DPI 零偏移、Esc/右键取消与报错处理）并适配 `ColorPanel.vue`，在 Windows 125%/150% 缩放与多屏环境下手工冒烟验证通过
+- [x] 4.3 实现 Windows 原生键鼠测试与桌面键鼠宏服务（Win32 Hook 全局录制、敏感提示、`SendInput` 注入自检、事件与等待像素颜色编辑、变速/循环/急停与退出必释放防卡键、置顶非聚焦 HUD 窗口、宏库分组与 JSON 导入导出）并适配 `InputTestPanel.vue` 与 `MacroPanel.vue`，通过状态机单测与 Windows 冒烟验证
 
 ## 5. Phase 4: 三大重构域落地（插件运行时、托管认证、自动更新）
 
@@ -42,7 +42,7 @@
 ## 6. Phase 5: 品牌一致性、双语完整度、多平台打包与 CI 发布
 
 - [ ] 6.1 建立 DK Monogram 单源 SVG 派生管线（PNG 多尺寸 + Windows `16/20/24/32` 档位多尺寸 ICO + AUMID 一致性）与双语词条完整性校验脚本，确保 `cargo clippy --workspace --all-targets`、`cargo test --workspace`、前端 `npm run typecheck`、图标检查与双语一致性检查全部零报错
-- [ ] 6.2 配置 GitHub Actions CI（`ci.yml`：Windows/macOS/Linux 构建、测试、PTY 与更新器 harness 验证）与发布流水线（`release.yml`：生成安装版 + 便携版及 `.sha256` / `latest.json` 签名元数据、校验唯一双语下载表 marker 并上传 Release）
+- [x] 6.2 配置 GitHub Actions CI（`ci.yml`：Windows/macOS/Linux 构建、测试、PTY 与更新器 harness 验证）与发布流水线（`release.yml`：生成安装版 + 便携版及 `.sha256` / `latest.json` 签名元数据、校验唯一双语下载表 marker 并上传 Release）
 - [ ] 6.3 编写双语 `README.md` / `README.en.md`、`AGENTS.md` 开发协作守则与 `docs/architecture.md` 长期架构文档，完成 Windows 真实打包产物的安装版与便携版升级/回滚冒烟验收
 
 ## Workflow follow-up

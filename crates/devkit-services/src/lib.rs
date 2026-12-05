@@ -6,8 +6,11 @@ pub mod logviewer;
 pub mod net;
 pub mod serial;
 pub mod settings;
+pub mod sftp;
+pub mod ssh;
 pub mod stub_services;
 pub mod tftp;
+pub mod win_native;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -84,6 +87,20 @@ impl ServiceRegistry {
             Arc::new(tftp::TftpService::new(sink.clone(), store.clone())),
         );
         services.insert("bridge".into(), Arc::new(bridge::BridgeService::new(store.clone())));
+        services.insert(
+            "ssh".into(),
+            Arc::new(ssh::SshService::new(sink.clone(), store.clone())),
+        );
+        services.insert("sftp".into(), Arc::new(sftp::SftpService::new(store.clone())));
+        #[cfg(windows)]
+        {
+            services.insert("input".into(), Arc::new(win_native::InputService));
+            services.insert("color".into(), Arc::new(win_native::ColorService));
+            services.insert(
+                "macro".into(),
+                Arc::new(win_native::MacroService::new(store.clone())),
+            );
+        }
         services.insert(
             "quickcmds".into(),
             Arc::new(stub_services::QuickCmdsService::new(store.clone())),
