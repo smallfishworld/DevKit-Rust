@@ -41,7 +41,7 @@
 
 ## 6. Phase 5: 品牌一致性、双语完整度、多平台打包与 CI 发布
 
-- [ ] 6.1 建立 DK Monogram 单源 SVG 派生管线（PNG 多尺寸 + Windows `16/20/24/32` 档位多尺寸 ICO + AUMID 一致性）与双语词条完整性校验脚本，确保 `cargo clippy --workspace --all-targets`、`cargo test --workspace`、前端 `npm run typecheck`、图标检查与双语一致性检查全部零报错
+- [x] 6.1 建立 DK Monogram 单源 SVG 派生管线（PNG 多尺寸 + Windows `16/20/24/32` 档位多尺寸 ICO + AUMID 一致性）与双语词条完整性校验脚本，确保 `cargo clippy --workspace --all-targets`、`cargo test --workspace`、前端 `npm run typecheck`、图标检查与双语一致性检查全部零报错
 - [x] 6.2 配置 GitHub Actions CI（`ci.yml`：Windows/macOS/Linux 构建、测试、PTY 与更新器 harness 验证）与发布流水线（`release.yml`：生成安装版 + 便携版及 `.sha256` / `latest.json` 签名元数据、校验唯一双语下载表 marker 并上传 Release）
 - [x] 6.3 编写双语 `README.md` / `README.en.md`、`AGENTS.md` 开发协作守则与 `docs/architecture.md` 长期架构文档，完成 Windows 真实打包产物的安装版与便携版升级/回滚冒烟验收
 

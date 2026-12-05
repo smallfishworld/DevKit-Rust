@@ -20,6 +20,7 @@ jobs:
       - run: npm --prefix frontend ci
       - run: npm --prefix frontend run typecheck
       - run: npm --prefix frontend run build
+      - run: node scripts/verify-quality.mjs
 
   rust:
     name: Rust (${{ matrix.name }})

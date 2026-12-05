@@ -11,6 +11,7 @@ pub mod sftp;
 pub mod ssh;
 pub mod stub_services;
 pub mod tftp;
+pub mod updates_service;
 pub mod win_native;
 
 use anyhow::{anyhow, Result};
@@ -131,7 +132,11 @@ impl ServiceRegistry {
         );
         services.insert(
             "sftp".into(),
-            Arc::new(sftp::SftpService::new(store.clone(), ui.clone())),
+            Arc::new(sftp::SftpService::new(
+                sink.clone(),
+                store.clone(),
+                ui.clone(),
+            )),
         );
         #[cfg(windows)]
         {
@@ -150,12 +155,15 @@ impl ServiceRegistry {
         services.insert(
             "plugins".into(),
             Arc::new(plugins_service::PluginsService::new(
-                sink,
-                store,
+                sink.clone(),
+                store.clone(),
                 stream_hub,
             )),
         );
-        services.insert("app-updates".into(), Arc::new(stub_services::AppUpdatesService));
+        services.insert(
+            "app-updates".into(),
+            Arc::new(updates_service::AppUpdatesService::new(sink, store, ui)),
+        );
         Self { services }
     }
 

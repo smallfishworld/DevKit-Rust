@@ -1,5 +1,5 @@
 use crate::config_store::ConfigStore;
-use crate::{BoxFuture, HostUiBridge, ToolService};
+use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use russh::client;
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 struct SftpClientHandler;
@@ -77,14 +78,20 @@ struct ActiveSftp {
 }
 
 pub struct SftpService {
+    sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
     ui: Arc<dyn HostUiBridge>,
     sessions: Mutex<HashMap<String, ActiveSftp>>,
 }
 
 impl SftpService {
-    pub fn new(store: Arc<ConfigStore>, ui: Arc<dyn HostUiBridge>) -> Self {
+    pub fn new(
+        sink: Arc<dyn EventSink>,
+        store: Arc<ConfigStore>,
+        ui: Arc<dyn HostUiBridge>,
+    ) -> Self {
         Self {
+            sink,
             store,
             ui,
             sessions: Mutex::new(HashMap::new()),
@@ -261,6 +268,113 @@ impl ToolService for SftpService {
                     let target = format!("{}/{}", dir.trim_end_matches('/'), name.trim());
                     active.sftp.create_dir(&target).await?;
                     Ok(json!({ "ok": true }))
+                }
+                "remote:rename" => {
+                    let old_path = payload
+                        .get("oldPath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少远端原路径"))?;
+                    let new_name = payload.get("newName").and_then(Value::as_str).unwrap_or("");
+                    if !is_valid_entry_name(new_name) {
+                        return Err(anyhow!("非法的新名称: {new_name}"));
+                    }
+                    let parent = old_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    let target = format!("{parent}/{}", new_name.trim());
+                    let map = self.sessions.lock().await;
+                    let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
+                    active.sftp.rename(old_path, &target).await?;
+                    Ok(json!({ "ok": true }))
+                }
+                "remote:delete" => {
+                    let target = payload
+                        .get("targetPath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少远端目标路径"))?;
+                    let is_dir = payload
+                        .get("isDir")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let map = self.sessions.lock().await;
+                    let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
+                    if is_dir {
+                        active.sftp.remove_dir(target).await?;
+                    } else {
+                        active.sftp.remove_file(target).await?;
+                    }
+                    Ok(json!({ "ok": true }))
+                }
+                "upload" => {
+                    let local_path = payload
+                        .get("localPath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少本地上传路径"))?;
+                    let remote_path = payload
+                        .get("remotePath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少远端目标路径"))?;
+                    let mut cycles = SymlinkCycleGuard::default();
+                    if !cycles.enter(Path::new(local_path))? {
+                        return Err(anyhow!("检测到符号链接环，终止上传"));
+                    }
+                    let mut src = tokio::fs::File::open(local_path).await?;
+                    let total = src.metadata().await?.len();
+                    let map = self.sessions.lock().await;
+                    let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
+                    let mut dst = active.sftp.create(remote_path).await?;
+                    let mut buf = [0u8; 32 * 1024];
+                    let mut sent = 0u64;
+                    loop {
+                        let n = src.read(&mut buf).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        dst.write_all(&buf[..n]).await?;
+                        sent += n as u64;
+                        self.sink.emit(ToolEvent {
+                            tool: "sftp".into(),
+                            panel_id: panel_id.to_string(),
+                            event_type: "progress".into(),
+                            payload: json!({ "direction": "upload", "transferred": sent, "total": total }),
+                        });
+                    }
+                    dst.flush().await?;
+                    Ok(json!({ "ok": true, "bytes": sent }))
+                }
+                "download" => {
+                    let remote_path = payload
+                        .get("remotePath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少远端下载路径"))?;
+                    let local_path = payload
+                        .get("localPath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少本地保存路径"))?;
+                    let mut guard = PartialFileGuard::new(PathBuf::from(local_path));
+                    let map = self.sessions.lock().await;
+                    let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
+                    let meta = active.sftp.metadata(remote_path).await?;
+                    let total = meta.size.unwrap_or(0);
+                    let mut src = active.sftp.open(remote_path).await?;
+                    let mut dst = tokio::fs::File::create(local_path).await?;
+                    let mut buf = [0u8; 32 * 1024];
+                    let mut recvd = 0u64;
+                    loop {
+                        let n = src.read(&mut buf).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        dst.write_all(&buf[..n]).await?;
+                        recvd += n as u64;
+                        self.sink.emit(ToolEvent {
+                            tool: "sftp".into(),
+                            panel_id: panel_id.to_string(),
+                            event_type: "progress".into(),
+                            payload: json!({ "direction": "download", "transferred": recvd, "total": total }),
+                        });
+                    }
+                    dst.flush().await?;
+                    guard.commit();
+                    Ok(json!({ "ok": true, "bytes": recvd }))
                 }
                 "pickKey" => {
                     if let Some(path) = self

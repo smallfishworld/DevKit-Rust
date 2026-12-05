@@ -149,8 +149,89 @@ fn win_clipboard_write(text: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn win_tab_window(_name: String, _command: Value) -> Result<bool, String> {
-    Ok(true)
+fn win_tab_window(app: AppHandle, name: String, command: Value) -> Result<bool, String> {
+    let label = format!("tab-{name}");
+    let action = command
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("show");
+
+    match action {
+        "show" | "attach" => {
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.show();
+                let _ = win.set_focus();
+                return Ok(true);
+            }
+            let url = WebviewUrl::App(format!("index.html?detached={name}").into());
+            let win = WebviewWindowBuilder::new(&app, &label, url)
+                .title(format!("DevKit - {name}"))
+                .inner_size(1200.0, 800.0)
+                .decorations(false)
+                .resizable(true)
+                .build()
+                .map_err(|e| e.to_string())?;
+
+            let app_clone = app.clone();
+            let tab_name = name.clone();
+            win.on_window_event(move |ev| {
+                if let tauri::WindowEvent::Destroyed = ev {
+                    let _ = app_clone.emit(
+                        "win:tab-window-closed",
+                        serde_json::json!({ "name": tab_name, "closeWorkbench": false }),
+                    );
+                }
+            });
+            Ok(true)
+        }
+        "hide" => {
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.hide();
+            }
+            Ok(true)
+        }
+        "focus" => {
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.set_focus();
+            }
+            Ok(true)
+        }
+        "minimize" => {
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.minimize();
+            }
+            Ok(true)
+        }
+        "toggle-maximize" => {
+            if let Some(win) = app.get_webview_window(&label) {
+                if win.is_maximized().unwrap_or(false) {
+                    let _ = win.unmaximize();
+                } else {
+                    let _ = win.maximize();
+                }
+            }
+            Ok(true)
+        }
+        "close" => {
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.close();
+            }
+            Ok(true)
+        }
+        "move" => {
+            if let Some(win) = app.get_webview_window(&label) {
+                let dx = command.get("offsetX").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let dy = command.get("offsetY").and_then(Value::as_i64).unwrap_or(0) as i32;
+                if let Ok(pos) = win.outer_position() {
+                    let _ = win.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(pos.x + dx, pos.y + dy),
+                    ));
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
 }
 
 /// 打开独立持久分区的托管登录窗（复用主窗应用标识，Cookie 与主窗彻底隔离）

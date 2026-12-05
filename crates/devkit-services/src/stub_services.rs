@@ -3,7 +3,6 @@ use crate::{BoxFuture, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_core::diff_engine::{diff_folders, diff_hex, diff_text, DEFAULT_MAX_DIFF_ROWS};
 use devkit_core::macro_codec::{import_devkit_macros_json, import_moba_macros};
-use devkit_updater::{DistributionKind, UpdateState};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -114,32 +113,6 @@ impl ToolService for DiffService {
                     Ok(json!({ "ok": true, "entries": entries }))
                 }
                 _ => Err(anyhow!("diff 服务未知操作: {action}")),
-            }
-        })
-    }
-}
-
-pub struct AppUpdatesService;
-
-impl ToolService for AppUpdatesService {
-    fn invoke<'a>(
-        &'a self,
-        _panel_id: &'a str,
-        action: &'a str,
-        _payload: Value,
-    ) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(async move {
-            let dist = if cfg!(target_os = "windows") {
-                DistributionKind::Portable
-            } else {
-                DistributionKind::Unsupported
-            };
-            match action {
-                "state" | "check" => Ok(serde_json::to_value(UpdateState::idle(
-                    env!("CARGO_PKG_VERSION"),
-                    dist,
-                ))?),
-                _ => Ok(json!({ "ok": true })),
             }
         })
     }
