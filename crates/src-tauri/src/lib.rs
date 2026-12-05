@@ -1,4 +1,7 @@
-use devkit_plugins::auth::{AuthProxyRequest, AuthProxyResponse, AuthScope, AuthSessionHost, CookieProvider};
+use devkit_plugins::auth::{
+    AuthProxyRequest, AuthProxyResponse, AuthScope, AuthSessionHost, CachedCookieJar,
+    CookieProvider,
+};
 use devkit_services::{BoxFuture, EventSink, HostUiBridge, ServiceRegistry, ToolEvent, ToolInvokeRequest};
 use serde::Serialize;
 use serde_json::Value;
@@ -66,9 +69,10 @@ impl EventSink for TauriEventSink {
     }
 }
 
-/// 基于 Tauri v2 原生 `WebviewWindow::cookies_for_url` 的安全 Cookie 提供器（支持 HttpOnly/Secure）
+/// 基于 Tauri v2 原生 `WebviewWindow::cookies_for_url` + 进程内存受控缓存的安全 Cookie 提供器
 struct TauriCookieProvider {
     app: AppHandle,
+    cache: Arc<CachedCookieJar>,
 }
 
 impl CookieProvider for TauriCookieProvider {
@@ -78,16 +82,20 @@ impl CookieProvider for TauriCookieProvider {
         target_url: &url::Url,
     ) -> anyhow::Result<Vec<(String, String)>> {
         let label = format!("auth-{partition_id}");
-        let win = self
-            .app
-            .get_webview_window(&label)
-            .ok_or_else(|| anyhow::anyhow!("未找到认证分区窗口: {label}"))?;
-        let parsed = Url::parse(target_url.as_str())?;
-        let cookies = win.cookies_for_url(parsed)?;
-        Ok(cookies
-            .into_iter()
-            .map(|c| (c.name().to_string(), c.value().to_string()))
-            .collect())
+        if let Some(win) = self.app.get_webview_window(&label) {
+            let parsed = Url::parse(target_url.as_str())?;
+            let cookies = win.cookies_for_url(parsed)?;
+            let pairs: Vec<(String, String)> = cookies
+                .into_iter()
+                .map(|c| (c.name().to_string(), c.value().to_string()))
+                .collect();
+            self.cache.update(partition_id, pairs.clone());
+            return Ok(pairs);
+        }
+        if let Some(cached) = self.cache.get(partition_id) {
+            return Ok(cached);
+        }
+        Err(anyhow::anyhow!("认证分区 {partition_id} 尚未登录，请先完成托管登录"))
     }
 }
 
@@ -282,6 +290,47 @@ async fn auth_proxy_request(
         .map_err(|e| e.to_string())
 }
 
+/// 宏录制/回放悬浮状态条（置顶、无边框、跳过任务栏、不抢占焦点）
+#[tauri::command]
+fn macro_hud_show(app: AppHandle, text: String, recording: bool) -> Result<bool, String> {
+    let label = "macro-hud";
+    if let Some(win) = app.get_webview_window(label) {
+        let script = format!(
+            "document.getElementById('t').className={};document.getElementById('t').textContent={};",
+            serde_json::to_string(if recording { "rec" } else { "" }).unwrap_or_default(),
+            serde_json::to_string(&text).unwrap_or_default()
+        );
+        let _ = win.eval(&script);
+        let _ = win.show();
+        return Ok(true);
+    }
+    let html = "data:text/html;charset=utf-8,<!doctype html><html><body style=\"margin:0;background:rgba(20,20,20,.92);color:#4ade80;font:13px sans-serif;display:flex;align-items:center;justify-content:center;height:100vh\"><div id=\"t\"></div></body></html>";
+    let parsed = Url::parse(html).map_err(|e| e.to_string())?;
+    let win = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(parsed))
+        .inner_size(280.0, 64.0)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focused(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let script = format!(
+        "document.getElementById('t').textContent={};",
+        serde_json::to_string(&text).unwrap_or_default()
+    );
+    let _ = win.eval(&script);
+    Ok(true)
+}
+
+#[tauri::command]
+fn macro_hud_hide(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("macro-hud") {
+        let _ = win.close();
+    }
+    Ok(true)
+}
+
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(feature = "installer-updater")]
@@ -298,6 +347,7 @@ pub fn run() {
             ));
             let cookies = Arc::new(TauriCookieProvider {
                 app: app.handle().clone(),
+                cache: Arc::new(CachedCookieJar::default()),
             });
             let auth_host = Arc::new(
                 AuthSessionHost::new(cookies).expect("failed to initialize AuthSessionHost"),
@@ -315,7 +365,9 @@ pub fn run() {
             win_clipboard_write,
             win_tab_window,
             auth_open_login_window,
-            auth_proxy_request
+            auth_proxy_request,
+            macro_hud_show,
+            macro_hud_hide
         ])
         .run(tauri::generate_context!())
         .expect("error while running DevKit-Rust");

@@ -39,4 +39,4 @@ cargo build --release -p devkit
 
 - Architecture: [docs/architecture.md](./docs/architecture.md)
 - Contributor & AI Guidelines: [AGENTS.md](./AGENTS.md)
-- OpenSpec Specifications & Plan: [openspec/changes/bootstrap-devkit-rust/](./openspec/changes/bootstrap-devkit-rust/)
+- OpenSpec Canonical Specifications: [openspec/specs/](./openspec/specs/) (Archived changes: [openspec/changes/archive/](./openspec/changes/archive/))

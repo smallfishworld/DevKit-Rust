@@ -5,8 +5,8 @@
 - [x] 1.1 初始化 Cargo Workspace（`devkit-core`、`devkit-services`、`devkit-plugins`、`devkit-updater`、`src-tauri`）与 `frontend/`（Vite + Vue 3.5 + TS + Element Plus + Pinia + xterm.js），验证 `cargo check --workspace` 与 `npm run typecheck` 通过
 - [x] 1.2 实现统一 IPC 契约：Rust 侧 `ToolService` trait、服务注册表、`tool_invoke` Command 与定向事件/Channel 路由，前端侧 `src/platform/bridge.ts` 实现 `window.api` 与拖放路径适配，并通过端到端 ping/dispose 冒烟测试
 - [x] 1.3 迁移工作台基础壳：无边框自绘标题栏、工具箱首页、多标签管理、暗色/多主题换肤、双语实时切换（`zh-CN`/`en`）、配置持久化与跨平台工具注册表裁剪（非 Windows 跳过 Windows 专属项），验证离线冷启动与多平台构建检查通过
-- [ ] 1.4 完成高危 POC #1（托管认证 Cookie 提取）：验证 Tauri v2（`>= 2.4.0`）`WebviewWindowBuilder::data_directory` 独立分区登录窗 + `cookies_for_url` 读取含 `HttpOnly`/`Secure` Cookie + `reqwest` 代发同源请求，记录窗口关闭后的 Cookie 保活方案结论
-- [ ] 1.5 完成高危 POC #2（Windows 原生能力）：在 Windows 上验证 `windows` crate 实现 `SetWindowsHookExW` 低级键鼠捕获、`SendInput` 注入自检与高 DPI 多屏物理像素截屏采样，确认无坐标偏移且退出必释放按键状态
+- [x] 1.4 完成高危 POC #1（托管认证 Cookie 提取）：验证 Tauri v2（`>= 2.4.0`）`WebviewWindowBuilder::data_directory` 独立分区登录窗 + `cookies_for_url` 读取含 `HttpOnly`/`Secure` Cookie + `reqwest` 代发同源请求，记录窗口关闭后的 Cookie 保活方案结论
+- [x] 1.5 完成高危 POC #2（Windows 原生能力）：在 Windows 上验证 `windows` crate 实现 `SetWindowsHookExW` 低级键鼠捕获、`SendInput` 注入自检与高 DPI 多屏物理像素截屏采样，确认无坐标偏移且退出必释放按键状态
 
 ## 2. Phase 1: `devkit-core` 纯算法与协议层（黄金基线对拍）
 

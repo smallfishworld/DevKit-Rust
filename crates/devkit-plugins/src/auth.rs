@@ -1,10 +1,37 @@
 use anyhow::{anyhow, Result};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
+
+/// 进程内存受控 Cookie 缓存：当独立分区登录窗关闭后仍可安全复用于同源代发，绝不落盘或暴露给插件
+#[derive(Default)]
+pub struct CachedCookieJar {
+    partitions: Mutex<HashMap<String, Vec<(String, String)>>>,
+}
+
+impl CachedCookieJar {
+    pub fn update(&self, partition_id: &str, cookies: Vec<(String, String)>) {
+        if let Ok(mut g) = self.partitions.lock() {
+            g.insert(partition_id.to_string(), cookies);
+        }
+    }
+
+    pub fn get(&self, partition_id: &str) -> Option<Vec<(String, String)>> {
+        self.partitions
+            .lock()
+            .ok()
+            .and_then(|g| g.get(partition_id).cloned())
+    }
+
+    pub fn clear(&self, partition_id: &str) {
+        if let Ok(mut g) = self.partitions.lock() {
+            g.remove(partition_id);
+        }
+    }
+}
 
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
 const FORBIDDEN_HEADERS: &[&str] = &[

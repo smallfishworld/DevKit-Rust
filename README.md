@@ -39,4 +39,4 @@ cargo build --release -p devkit
 
 - 长期架构设计：[docs/architecture.md](./docs/architecture.md)
 - AI 与开发者协作守则：[AGENTS.md](./AGENTS.md)
-- OpenSpec 需求与规划：[openspec/changes/bootstrap-devkit-rust/](./openspec/changes/bootstrap-devkit-rust/)
+- OpenSpec 权威主规格：[openspec/specs/](./openspec/specs/)（历史归档：[openspec/changes/archive/](./openspec/changes/archive/)）
