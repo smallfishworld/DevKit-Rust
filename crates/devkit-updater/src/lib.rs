@@ -1,5 +1,16 @@
+pub mod github;
+pub mod swapper;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DistributionKind {
+    Installer,
+    Portable,
+    Unsupported,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -7,26 +18,25 @@ pub struct UpdateState {
     pub phase: String,
     pub current_version: String,
     pub supported: bool,
-    pub format: String,
-    pub latest: Option<serde_json::Value>,
-    pub progress: Option<serde_json::Value>,
-    pub error: Option<String>,
+    pub format: DistributionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<github::ReleaseCandidate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl UpdateState {
-    pub fn idle(current_version: &str) -> Self {
+    pub fn idle(current_version: &str, format: DistributionKind) -> Self {
         Self {
             phase: "idle".into(),
             current_version: current_version.into(),
-            supported: cfg!(target_os = "windows"),
-            format: if cfg!(target_os = "windows") {
-                "portable".into()
-            } else {
-                "unsupported".into()
-            },
-            latest: None,
-            progress: None,
-            error: None,
+            supported: format != DistributionKind::Unsupported,
+            format,
+            release: None,
+            mirror: None,
+            message: None,
         }
     }
 }
@@ -34,8 +44,11 @@ impl UpdateState {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let digest = hasher.finalize();
-    digest.iter().map(|b| format!("{:02x}", b)).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
 }
 
 pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {

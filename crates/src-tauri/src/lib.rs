@@ -1,8 +1,10 @@
+use devkit_plugins::auth::{AuthProxyRequest, AuthProxyResponse, AuthScope, AuthSessionHost, CookieProvider};
 use devkit_services::{EventSink, ServiceRegistry, ToolEvent, ToolInvokeRequest};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State, Url};
+use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
 
 struct TauriEventSink {
     app: AppHandle,
@@ -14,8 +16,34 @@ impl EventSink for TauriEventSink {
     }
 }
 
+/// 基于 Tauri v2 原生 `WebviewWindow::cookies_for_url` 的安全 Cookie 提供器（支持 HttpOnly/Secure）
+struct TauriCookieProvider {
+    app: AppHandle,
+}
+
+impl CookieProvider for TauriCookieProvider {
+    fn cookies_for_url(
+        &self,
+        partition_id: &str,
+        target_url: &url::Url,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let label = format!("auth-{partition_id}");
+        let win = self
+            .app
+            .get_webview_window(&label)
+            .ok_or_else(|| anyhow::anyhow!("未找到认证分区窗口: {label}"))?;
+        let parsed = Url::parse(target_url.as_str())?;
+        let cookies = win.cookies_for_url(parsed)?;
+        Ok(cookies
+            .into_iter()
+            .map(|c| (c.name().to_string(), c.value().to_string()))
+            .collect())
+    }
+}
+
 struct AppState {
     registry: Arc<ServiceRegistry>,
+    auth_host: Arc<AuthSessionHost>,
 }
 
 #[derive(Serialize)]
@@ -75,32 +103,72 @@ fn win_tab_window(_name: String, _command: Value) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Phase 0 POC: 验证 Tauri v2 原生 `cookies_for_url` 读取 Webview 底层 Cookie（含 HttpOnly/Secure）
+/// 打开独立持久分区的托管登录窗（复用主窗应用标识，Cookie 与主窗彻底隔离）
 #[tauri::command]
-fn auth_poc_cookies_for_url(
+fn auth_open_login_window(
     app: AppHandle,
-    window_label: String,
-    target_url: String,
-) -> Result<Vec<String>, String> {
-    let win = app
-        .get_webview_window(&window_label)
-        .ok_or_else(|| format!("未找到窗口: {window_label}"))?;
-    let parsed = Url::parse(&target_url).map_err(|e| e.to_string())?;
-    let cookies = win.cookies_for_url(parsed).map_err(|e| e.to_string())?;
-    Ok(cookies
-        .into_iter()
-        .map(|c| format!("{}={}", c.name(), c.value()))
-        .collect())
+    partition_id: String,
+    login_url: String,
+) -> Result<String, String> {
+    let scope = AuthScope::validate(&login_url, &[])?;
+    let label = format!("auth-{partition_id}");
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(label);
+    }
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("auth-partitions")
+        .join(&partition_id);
+    let parsed = Url::parse(&scope.login_url).map_err(|e| e.to_string())?;
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed))
+        .title("DevKit Login")
+        .inner_size(960.0, 680.0)
+        .data_directory(data_dir)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(label)
+}
+
+/// 托管认证同源代发请求（提取分区 Cookie，永不返回给调用方）
+#[tauri::command]
+async fn auth_proxy_request(
+    state: State<'_, AppState>,
+    partition_id: String,
+    login_url: String,
+    auth_origins: Vec<String>,
+    req: AuthProxyRequest,
+) -> Result<AuthProxyResponse, String> {
+    let scope = AuthScope::validate(&login_url, &auth_origins)?;
+    let caps: HashSet<String> = ["auth.session".to_string()].into_iter().collect();
+    state
+        .auth_host
+        .proxy_request(&caps, &scope, &partition_id, req)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let sink = Arc::new(TauriEventSink {
                 app: app.handle().clone(),
             });
             let registry = Arc::new(ServiceRegistry::new(sink));
-            app.manage(AppState { registry });
+            let cookies = Arc::new(TauriCookieProvider {
+                app: app.handle().clone(),
+            });
+            let auth_host = Arc::new(
+                AuthSessionHost::new(cookies).expect("failed to initialize AuthSessionHost"),
+            );
+            app.manage(AppState {
+                registry,
+                auth_host,
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -109,7 +177,8 @@ pub fn run() {
             win_clipboard_read,
             win_clipboard_write,
             win_tab_window,
-            auth_poc_cookies_for_url
+            auth_open_login_window,
+            auth_proxy_request
         ])
         .run(tauri::generate_context!())
         .expect("error while running DevKit-Rust");

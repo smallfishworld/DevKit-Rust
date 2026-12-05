@@ -17,8 +17,11 @@ license = "MIT"
 anyhow = "1.0"
 dirs = "6.0"
 encoding_rs = "0.8"
+notify = "8"
 portable-pty = "0.9"
 regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rquickjs = { version = "0.15", features = ["parallel"] }
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

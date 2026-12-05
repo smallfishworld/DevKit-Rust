@@ -32,12 +32,12 @@
 
 ## 5. Phase 4: 三大重构域落地（插件运行时、托管认证、自动更新）
 
-- [ ] 5.1 实现重构版插件宿主核心（`devkit-plugins`：`PluginRuntime` trait + `RQuickJsRuntime` 内存上限/执行超时中断/轻量 Web 标准 polyfill、独立沙箱实例生命周期、高频 `status`/`log` 增量事件同步与一键重试绑定），通过插件隔离、超时中止与崩溃恢复单元测试
-- [ ] 5.2 接通多传输 `StreamSessionBridge`（`serial`/`ssh`/`net`/`pty`）的独立订阅、连接代际租约、串口有界输入扣留/同租约顺序补发、秘密值隔离与快捷命令宏插件动作步骤，并适配 `DevKit-Plugins` 参考插件完成端到端回归测试
-- [ ] 5.3 实现基于 Tauri v2 `data_directory` + `cookies_for_url` + `reqwest` 的 `auth.session` 托管认证宿主（同源白名单、受禁请求头拦截、有界响应文本、Cookie 零泄漏与登录子窗应用标识一致），通过越界拦截单元测试与真实登录窗口冒烟测试
-- [ ] 5.4 实现本地插件开发目录防抖热重载（`notify`）与 HTTPS 扩展源 v2 版本治理（SHA-256、`minHostVersion`、`transports`、`deprecated`、`yanked` 拦截）并适配扩展中心 UI，通过治理与热重载测试
-- [ ] 5.5 实现安装版 `tauri-plugin-updater` 签名更新通道（Ed25519 校验 + GitHub Release `latest.json` + 双语发布说明展示），验证有效签名放行与篡改签名拒绝
-- [ ] 5.6 实现便携版纯 Rust 更新器 `devkit-updater`（GitHub API 403/429 发布页回退、官方直连测速与 `updates.mirrors` 镜像切换、Range 断点续传、SHA-256 校验、后台下载状态栏/标题栏进度、退出前占用与同名冲突拦截、用户文件保护备份迁回与失败回滚），通过替身进程更新/占用/回滚自动化 harness 测试
+- [x] 5.1 实现重构版插件宿主核心（`devkit-plugins`：`PluginRuntime` trait + `RQuickJsRuntime` 内存上限/执行超时中断/轻量 Web 标准 polyfill、独立沙箱实例生命周期、高频 `status`/`log` 增量事件同步与一键重试绑定），通过插件隔离、超时中止与崩溃恢复单元测试
+- [x] 5.2 接通多传输 `StreamSessionBridge`（`serial`/`ssh`/`net`/`pty`）的独立订阅、连接代际租约、串口有界输入扣留/同租约顺序补发、秘密值隔离与快捷命令宏插件动作步骤，并适配 `DevKit-Plugins` 参考插件完成端到端回归测试
+- [x] 5.3 实现基于 Tauri v2 `data_directory` + `cookies_for_url` + `reqwest` 的 `auth.session` 托管认证宿主（同源白名单、受禁请求头拦截、有界响应文本、Cookie 零泄漏与登录子窗应用标识一致），通过越界拦截单元测试与真实登录窗口冒烟测试
+- [x] 5.4 实现本地插件开发目录防抖热重载（`notify`）与 HTTPS 扩展源 v2 版本治理（SHA-256、`minHostVersion`、`transports`、`deprecated`、`yanked` 拦截）并适配扩展中心 UI，通过治理与热重载测试
+- [x] 5.5 实现安装版 `tauri-plugin-updater` 签名更新通道（Ed25519 校验 + GitHub Release `latest.json` + 双语发布说明展示），验证有效签名放行与篡改签名拒绝
+- [x] 5.6 实现便携版纯 Rust 更新器 `devkit-updater`（GitHub API 403/429 发布页回退、官方直连测速与 `updates.mirrors` 镜像切换、Range 断点续传、SHA-256 校验、后台下载状态栏/标题栏进度、退出前占用与同名冲突拦截、用户文件保护备份迁回与失败回滚），通过替身进程更新/占用/回滚自动化 harness 测试
 
 ## 6. Phase 5: 品牌一致性、双语完整度、多平台打包与 CI 发布
 

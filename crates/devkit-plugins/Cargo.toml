@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+devkit-core = { path = "../devkit-core" }
+notify.workspace = true
+reqwest.workspace = true
+rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
 url.workspace = true

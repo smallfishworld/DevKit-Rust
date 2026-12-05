@@ -8,8 +8,12 @@ license.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+anyhow.workspace = true
 arboard = "3"
+devkit-plugins = { path = "../devkit-plugins" }
 devkit-services = { path = "../devkit-services" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.5", features = [] }
+tauri-plugin-updater = "2"
+url.workspace = true

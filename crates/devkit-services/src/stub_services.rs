@@ -3,7 +3,7 @@ use crate::{BoxFuture, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_core::diff_engine::{diff_text, DEFAULT_MAX_DIFF_ROWS};
 use devkit_plugins::PluginSnapshot;
-use devkit_updater::UpdateState;
+use devkit_updater::{DistributionKind, UpdateState};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -78,7 +78,14 @@ impl ToolService for PluginsService {
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             match action {
-                "snapshot" | "list" => Ok(serde_json::to_value(PluginSnapshot::default())?),
+                "snapshot" | "list" => Ok(serde_json::to_value(PluginSnapshot::empty(
+                    env!("CARGO_PKG_VERSION"),
+                ))?),
+                "sources:list" => Ok(json!({
+                    "ok": true,
+                    "hostVersion": env!("CARGO_PKG_VERSION"),
+                    "sources": []
+                })),
                 _ => Ok(json!({ "ok": true })),
             }
         })
@@ -95,9 +102,15 @@ impl ToolService for AppUpdatesService {
         _payload: Value,
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
+            let dist = if cfg!(target_os = "windows") {
+                DistributionKind::Portable
+            } else {
+                DistributionKind::Unsupported
+            };
             match action {
                 "state" | "check" => Ok(serde_json::to_value(UpdateState::idle(
                     env!("CARGO_PKG_VERSION"),
+                    dist,
                 ))?),
                 _ => Ok(json!({ "ok": true })),
             }
