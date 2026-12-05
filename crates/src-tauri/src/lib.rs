@@ -152,8 +152,11 @@ async fn auth_proxy_request(
 }
 
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "installer-updater")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+    builder
         .setup(|app| {
             let sink = Arc::new(TauriEventSink {
                 app: app.handle().clone(),

@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+installer-updater = ["dep:tauri-plugin-updater"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -19,5 +20,5 @@ devkit-services = { path = "../devkit-services" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.5", features = [] }
-tauri-plugin-updater = "2"
+tauri-plugin-updater = { version = "2", optional = true }
 url.workspace = true
