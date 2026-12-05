@@ -1,9 +1,13 @@
+pub mod bridge;
 pub mod codec;
 pub mod config_store;
 pub mod local_terminal;
+pub mod logviewer;
+pub mod net;
 pub mod serial;
 pub mod settings;
 pub mod stub_services;
+pub mod tftp;
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -70,6 +74,16 @@ impl ServiceRegistry {
             "serial".into(),
             Arc::new(serial::SerialService::new(sink.clone(), store.clone())),
         );
+        services.insert("logviewer".into(), Arc::new(logviewer::LogViewerService::new()));
+        services.insert(
+            "net".into(),
+            Arc::new(net::NetService::new(sink.clone(), store.clone())),
+        );
+        services.insert(
+            "tftp".into(),
+            Arc::new(tftp::TftpService::new(sink.clone(), store.clone())),
+        );
+        services.insert("bridge".into(), Arc::new(bridge::BridgeService::new(store.clone())));
         services.insert(
             "quickcmds".into(),
             Arc::new(stub_services::QuickCmdsService::new(store.clone())),

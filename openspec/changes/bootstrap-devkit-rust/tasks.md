@@ -11,7 +11,7 @@
 ## 2. Phase 1: `devkit-core` 纯算法与协议层（黄金基线对拍）
 
 - [ ] 2.1 迁移终端清洗与流控算法（`vtguard`、`logtext`、`terminal_stream` 含 OutputWindow ACK 水位与 LogFormatter），对照原 DevKit `vtguard-test`/`logtext-test`/`termflow-test`/`terminal-test` 用例及 `rust-anything` 录制样本验证 100% 字节级等价（`cargo test -p devkit-core`）
-- [ ] 2.2 迁移串口与桥接协议状态机（`ymodem`、`zmodem`、`bridge_proto` 含 Telnet IAC 与 JSON 行协议），以原测试向量验证全部正常/异常帧与转义边界通过 `cargo test -p devkit-core`
+- [x] 2.2 迁移串口与桥接协议状态机（`ymodem`、`zmodem`、`bridge_proto` 含 Telnet IAC 与 JSON 行协议），以原测试向量验证全部正常/异常帧与转义边界通过 `cargo test -p devkit-core`
 - [ ] 2.3 迁移工程算法引擎（`diff_engine` 文本/十六进制/文件夹对比与大结果截断、`log_index` 稀疏字节索引/UTF-8/GBK/GB18030/UTF-16 换行与 `\r\r\n` 剥离/布尔与正则查询编译、`macro_codec` 含 MobaXterm 解析、`hexutil`、程序员计算器与大小端/时间戳算法），通过全量单元测试与黄金向量对拍
 - [x] 2.4 实现 API v2 插件契约校验 crate 模块（`plugin_contract`：Manifest/SemVer/`minHostVersion`/入口越界校验、配置 Schema 与 `x-visibleWhen` 条件显隐及对象数组校验），对照原 `plugin-sdk-v2-test` 全部用例验证通过
 
@@ -20,8 +20,8 @@
 - [ ] 3.1 实现串口服务（`serialport` 专用收发线程、`tx_broker` 发送仲裁、`secret_redactor` 跨批口令脱敏、YMODEM/ZMODEM 进度与取消、12 个月默认日志保留清理、系统防休眠与休眠/唤醒审计标记、顶部连接参数预设）并适配复用 `SerialPanel.vue`，验证串口收发、清屏边界、20 万行彩色回滚与按需磁盘历史测试全部通过
 - [ ] 3.2 实现 SSH 与本地终端服务（`russh` 密码/私钥连接与 `keyring` 安全凭据存储/明文提示回退、`portable-pty` 多 Shell Profile 枚举与清理、终端尺寸同步、ACK 背压与磁盘历史）并适配 `SshPanel.vue` 与 `LocalTerminalPanel.vue`，通过 PTY 冒烟与断线清理测试
 - [ ] 3.3 实现 SFTP 双栏文件管理服务（`russh-sftp` 本地/远端浏览与基础操作、递归上传下载、符号链接环检测、断线/取消即时清理半截文件）并适配 `SftpPanel.vue`，通过本地/回环集成测试验证环防护与半截文件清理
-- [ ] 3.4 实现超大日志流式查看器服务（基于 `devkit-core::log_index` 的多实例会话、大文件随机行切片、流式布尔/正则过滤上限保护、`tail -f` 增量追踪与筛选导出）并适配 `LogViewerPanel.vue`，用百 MB 级多编码测试日志验证内存占用与查询性能
-- [ ] 3.5 实现独立网络与桥接服务（TFTP RFC 1350 + `blksize`/`timeout`/`tsize` 并发与根目录防穿越、TCP/UDP 网络助手、最多 8 路串口↔TCP 桥接含冲突拦截/Telnet IAC/JSON 行远程管理）并适配 `TftpPanel.vue`、`NetPanel.vue`、`BridgePanel.vue`，通过回环与并发测试
+- [x] 3.4 实现超大日志流式查看器服务（基于 `devkit-core::log_index` 的多实例会话、大文件随机行切片、流式布尔/正则过滤上限保护、`tail -f` 增量追踪与筛选导出）并适配 `LogViewerPanel.vue`，用百 MB 级多编码测试日志验证内存占用与查询性能
+- [x] 3.5 实现独立网络与桥接服务（TFTP RFC 1350 + `blksize`/`timeout`/`tsize` 并发与根目录防穿越、TCP/UDP 网络助手、最多 8 路串口↔TCP 桥接含冲突拦截/Telnet IAC/JSON 行远程管理）并适配 `TftpPanel.vue`、`NetPanel.vue`、`BridgePanel.vue`，通过回环与并发测试
 - [ ] 3.6 实现串口/SSH 共享快捷命令宏服务（文本/HEX/按键/延时、分组与拖拽排序、DevKit JSON 与 MobaXterm 兼容导入及废弃步骤丢弃）并打通双面板分屏（20%–80% 持久宽度 + 共享命令栏）与 Tab 拆窗/移回主窗口，验证迁移期间连接、终端输出与分屏比例保持不断
 
 ## 4. Phase 3: 工程辅助工具与 Windows 原生桌面自动化

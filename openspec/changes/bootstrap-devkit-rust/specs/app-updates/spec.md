@@ -6,14 +6,19 @@
 
 ## ADDED Requirements
 
-### Requirement: 双分发形态的 GitHub Release 检查与限流回退
+### Requirement: 分级平台与双分发形态的 GitHub Release 检查及限流回退
 
-应用 MUST 识别当前运行的分发形态（安装版或便携版），从官方 GitHub Release 检查对应格式的最新稳定更新并展示双语发布说明。当 GitHub API 匿名配额受限（返回 403/429）时，便携版通道 MUST 自动回退至零配额发布页通道解析最新版本、文件大小与官方 `.sha256` 边车校验文件；信息不齐全时 MUST 提示无法在应用内更新并保留手动发布页入口。离线或远端异常时 MUST 不阻塞工作台正常使用。
+应用内自动下载与重启更新 MUST 以 Windows x64（Tier 1）为完整支持目标，并识别其分发形态（安装版或便携版）；macOS 与 Linux（Tier 2）MUST 支持检查版本与查看双语发布说明，并引导用户前往 GitHub Release 页面手动下载，不承担无签名静默更新。当 GitHub API 匿名配额受限（返回 403/429）时，便携版通道 MUST 自动回退至零配额发布页通道解析最新版本、文件大小与官方 `.sha256` 边车校验文件；离线或远端异常时 MUST 不阻塞工作台正常使用。
 
 #### Scenario: API 限流时自动回退发布页通道
 
-- **WHEN** 用户检查更新时 `api.github.com` 返回 403 或 429，且最新发布存在对应便携包与 `.sha256` 边车附件
+- **WHEN** Windows 便携版检查更新时 `api.github.com` 返回 403 或 429，且最新发布存在对应便携包与 `.sha256` 边车附件
 - **THEN** 应用经发布页通道获取版本与校验信息，用户仍可正常完成应用内校验下载与重启更新。
+
+#### Scenario: Tier 2 平台（macOS/Linux）发现新版本
+
+- **WHEN** macOS 或 Linux 用户检查到新版本
+- **THEN** 界面展示双语发布说明并提供直达 GitHub Release 页面的下载入口，不尝试执行 Windows 原地替换逻辑。
 
 #### Scenario: 离线检查更新
 

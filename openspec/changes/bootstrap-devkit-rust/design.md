@@ -4,7 +4,9 @@
 
 动机与重构目标见 [proposal.md](./proposal.md)。原 Electron 版 DevKit 具备清晰的三层分离（`src/main` ~1.27 万行、`src/shared` ~0.43 万行、`src/renderer` ~2.58 万行），且已在 IPC 边界上约束了统一的 `window.api.invoke(tool, action, panelId, payload)` 单通道契约与 136 份单测。这一现状使得 `DevKit-Rust` 可以采用 **Tauri v2 + Rust Cargo Workspace + 复用现有 Vue 3 / Element Plus / xterm.js 前端** 的方案 A，在控制 UI 改动面的前提下彻底重构后端、原生能力、插件运行时、托管认证与自动更新体系。
 
-本设计覆盖全部 10 个能力规格（见 `specs/*/spec.md`），以 Windows x64 作为一等完整交付目标，同时保证 macOS / Linux 离线运行全部跨平台核心工具。
+本设计覆盖全部 10 个能力规格（见 `specs/*/spec.md`），采用 **Tier 1 / Tier 2 分级跨平台策略**：
+- **Tier 1（Windows x64）**：完整支持全部 16 个工具、安装版/便携版应用内自动更新与完整打包冒烟验收。
+- **Tier 2（macOS arm64 / Linux x64）**：提供 13 个跨平台核心工具（自动隐藏 Windows 专属键鼠/取色工具），CI 自动产出对应构建包；更新入口引导前往 GitHub Release 手动下载；Linux WebKitGTK 下若 WebGL 上下文受限自动降级 Canvas 渲染兜底。
 
 ## Goals / Non-Goals
 

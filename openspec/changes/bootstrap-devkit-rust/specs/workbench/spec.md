@@ -6,19 +6,19 @@ DevKit-Rust 的跨平台本地多工具工作台，统一承载工具面板、�
 
 ## ADDED Requirements
 
-### Requirement: 跨平台离线工作台与平台能力裁剪
+### Requirement: 跨平台离线工作台与分级平台能力裁剪
 
-应用 MUST 支持在 Windows、macOS 与 Linux 本地离线运行核心通信、终端、网络与工程辅助工具，无需云端账户或外网服务。依赖 Windows 系统能力的工具（键鼠输入测试、桌面键鼠宏、屏幕取色器）MUST 仅在 Windows 平台注册与展示；非 Windows 平台启动时 MUST 自动跳过这些能力且不报错。
+应用 MUST 采用分级跨平台策略并支持离线运行：Windows x64 为 Tier 1 一等平台，提供全部 16 个内置工具；macOS（Apple Silicon）与 Linux（x64）为 Tier 2 平台，提供全部 13 个跨平台核心通信、终端、网络与工程辅助工具，无需云端账户或外网服务。依赖 Windows 系统能力的工具（键鼠输入测试、桌面键鼠宏、屏幕取色器）MUST 仅在 Windows 平台注册与展示；非 Windows 平台启动时 MUST 自动跳过这些能力且不报错。
 
-#### Scenario: 非 Windows 平台离线启动
+#### Scenario: Tier 2 平台（macOS/Linux）离线启动
 
 - **WHEN** 用户在断网的 macOS 或 Linux 环境下启动应用
-- **THEN** 主界面正常打开，工具箱仅展示当前平台支持的核心工具，不因缺少 Windows 系统能力产生报错。
+- **THEN** 主界面正常打开，工具箱展示 13 个跨平台核心工具并自动隐藏 Windows 专属工具，不因缺少 Windows 系统能力产生报错。
 
-#### Scenario: Windows 平台完整能力启动
+#### Scenario: Tier 1 平台（Windows x64）完整能力启动
 
 - **WHEN** 用户在断网的 Windows 设备上启动应用
-- **THEN** 全部核心工具与 Windows 原生工具均可在离线状态下打开和使用。
+- **THEN** 全部 16 个内置工具均可在离线状态下打开和使用。
 
 ### Requirement: 统一单通道工具调用与多面板会话隔离
 
