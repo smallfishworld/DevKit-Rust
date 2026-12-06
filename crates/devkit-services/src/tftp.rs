@@ -70,13 +70,17 @@ impl TftpService {
     async fn start_instance(&self, panel_id: &str, payload: Value) -> Result<Value> {
         self.stop_instance(panel_id).await;
         let host = payload
-            .get("host")
+            .get("address")
+            .or_else(|| payload.get("host"))
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or("0.0.0.0");
         let port = payload.get("port").and_then(Value::as_u64).unwrap_or(69) as u16;
         let root_str = payload
-            .get("rootDir")
+            .get("root")
+            .or_else(|| payload.get("rootDir"))
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow!("缺少 TFTP 根目录"))?;
         let root_dir = PathBuf::from(root_str);
         if !root_dir.is_dir() {
@@ -127,7 +131,7 @@ impl TftpService {
                 root_dir,
             },
         );
-        Ok(json!({ "ok": true, "running": true, "localAddr": local_addr }))
+        Ok(json!({ "ok": true, "running": true, "address": host, "localAddr": local_addr }))
     }
 }
 
@@ -188,11 +192,35 @@ async fn handle_rrq(
         block_no = block_no.wrapping_add(1);
     }
 
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    sink.emit(ToolEvent {
+        tool: "tftp".into(),
+        panel_id: panel_id.clone(),
+        event_type: "transfer".into(),
+        payload: json!({
+            "id": now_ms,
+            "peer": peer.to_string(),
+            "dir": "get",
+            "direction": "rrq",
+            "filename": filename,
+            "file": filename,
+            "totalBytes": data.len(),
+            "transferred": data.len(),
+            "bytes": data.len(),
+            "done": true,
+            "ok": true,
+            "error": Value::Null,
+            "startedAt": now_ms
+        }),
+    });
     sink.emit(ToolEvent {
         tool: "tftp".into(),
         panel_id,
-        event_type: "transfer".into(),
-        payload: json!({ "direction": "rrq", "file": filename, "bytes": data.len(), "ok": true }),
+        event_type: "log".into(),
+        payload: json!({ "line": format!("RRQ {filename} -> {peer} ({} B)", data.len()), "time": now_ms }),
     });
     Ok(())
 }
@@ -238,11 +266,35 @@ async fn handle_wrq(
     }
 
     tokio::fs::write(&path, &collected).await?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    sink.emit(ToolEvent {
+        tool: "tftp".into(),
+        panel_id: panel_id.clone(),
+        event_type: "transfer".into(),
+        payload: json!({
+            "id": now_ms,
+            "peer": peer.to_string(),
+            "dir": "put",
+            "direction": "wrq",
+            "filename": filename,
+            "file": filename,
+            "totalBytes": collected.len(),
+            "transferred": collected.len(),
+            "bytes": collected.len(),
+            "done": true,
+            "ok": true,
+            "error": Value::Null,
+            "startedAt": now_ms
+        }),
+    });
     sink.emit(ToolEvent {
         tool: "tftp".into(),
         panel_id,
-        event_type: "transfer".into(),
-        payload: json!({ "direction": "wrq", "file": filename, "bytes": collected.len(), "ok": true }),
+        event_type: "log".into(),
+        payload: json!({ "line": format!("WRQ {filename} <- {peer} ({} B)", collected.len()), "time": now_ms }),
     });
     Ok(())
 }
@@ -259,26 +311,64 @@ impl ToolService for TftpService {
                 "config:get" => {
                     let cfg = self
                         .store
-                        .get_section("tftp", json!({ "host": "0.0.0.0", "port": 69, "rootDir": "" }))
+                        .get_section("tftp", json!({ "address": "0.0.0.0", "port": 69, "root": "" }))
                         .await;
                     let running = self.instances.lock().await.contains_key(panel_id);
-                    Ok(json!({ "config": cfg, "running": running }))
+                    let port = cfg.get("port").and_then(Value::as_u64).unwrap_or(69);
+                    let root = cfg
+                        .get("root")
+                        .or_else(|| cfg.get("rootDir"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let address = cfg
+                        .get("address")
+                        .or_else(|| cfg.get("host"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("0.0.0.0");
+                    Ok(json!({
+                        "port": port,
+                        "root": root,
+                        "address": address,
+                        "config": cfg,
+                        "running": running
+                    }))
                 }
-                "list-ips" => Ok(json!(["0.0.0.0", "127.0.0.1"])),
-                "start" => self.start_instance(panel_id, payload).await,
+                "config:set" => {
+                    self.store.set_section("tftp", payload.clone()).await?;
+                    Ok(json!({ "ok": true }))
+                }
+                "list-ips" => Ok(json!({
+                    "ips": [
+                        { "address": "127.0.0.1", "name": "Loopback" }
+                    ]
+                })),
+                "start" => match self.start_instance(panel_id, payload).await {
+                    Ok(v) => Ok(v),
+                    Err(e) => Ok(json!({ "ok": false, "error": e.to_string() })),
+                },
                 "stop" => {
                     self.stop_instance(panel_id).await;
                     Ok(json!({ "ok": true }))
                 }
                 "pick-dir" => {
                     if let Some(dir) = self.ui.pick_directory("选择 TFTP 根目录").await {
-                        Ok(json!({ "ok": true, "dir": dir }))
+                        self.sink.emit(ToolEvent {
+                            tool: "tftp".into(),
+                            panel_id: panel_id.to_string(),
+                            event_type: "dir-picked".into(),
+                            payload: json!({ "root": dir }),
+                        });
+                        Ok(json!({ "ok": true, "dir": dir, "root": dir }))
                     } else {
                         Ok(json!({ "ok": false, "canceled": true }))
                     }
                 }
                 "open-dir" => {
-                    if let Some(dir) = payload.get("dir").and_then(Value::as_str) {
+                    if let Some(dir) = payload
+                        .get("root")
+                        .or_else(|| payload.get("dir"))
+                        .and_then(Value::as_str)
+                    {
                         self.ui.open_path(dir)?;
                         Ok(json!({ "ok": true }))
                     } else {

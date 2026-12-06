@@ -43,6 +43,59 @@ impl BridgeService {
         }
     }
 
+    fn default_identity() -> Value {
+        let channels: Vec<Value> = (1..=8)
+            .map(|cid| {
+                json!({
+                    "cid": cid,
+                    "port": "",
+                    "baudRate": 115200,
+                    "tcpPort": 10000 + cid
+                })
+            })
+            .collect();
+        json!({
+            "mode": "server",
+            "remoteHost": "127.0.0.1",
+            "remotePort": 19900,
+            "remoteOn": false,
+            "shared": { "dataBits": 8, "parity": "none", "stopBits": 1, "flowCtrl": "none" },
+            "allowMulti": true,
+            "telnetMode": true,
+            "channels": channels
+        })
+    }
+
+    fn parse_channel_config(payload: &Value) -> Result<BridgeChannelConfig> {
+        if let Ok(cfg) = serde_json::from_value::<BridgeChannelConfig>(payload.clone()) {
+            return Ok(cfg);
+        }
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| payload.get("cid").and_then(Value::as_u64).map(|c| format!("ch{c}")))
+            .ok_or_else(|| anyhow!("缺少通道编号"))?;
+        let serial_path = payload
+            .get("serialPath")
+            .or_else(|| payload.get("port"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("请先选择串口"))?
+            .to_string();
+        let baud_rate = payload.get("baudRate").and_then(Value::as_u64).unwrap_or(115200) as u32;
+        let tcp_port = payload.get("tcpPort").and_then(Value::as_u64).unwrap_or(10001) as u16;
+        let telnet_iac = payload.get("telnetIac").and_then(Value::as_bool).unwrap_or(true);
+        Ok(BridgeChannelConfig {
+            id,
+            serial_path,
+            baud_rate,
+            tcp_port,
+            telnet_iac,
+        })
+    }
+
     async fn start_channel(&self, cfg: BridgeChannelConfig) -> Result<Value> {
         let mut map = self.channels.lock().await;
         if map.len() >= MAX_BRIDGE_CHANNELS && !map.contains_key(&cfg.id) {
@@ -79,43 +132,86 @@ impl ToolService for BridgeService {
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             match action {
-                "attach" | "status" => {
-                    let config = self
-                        .store
-                        .get_section("bridge", json!({ "channels": [] }))
-                        .await;
-                    let active: Vec<Value> = self
-                        .channels
-                        .lock()
-                        .await
+                "attach" => {
+                    let saved = self.store.get_section("bridge", Value::Null).await;
+                    let identity = if saved.get("mode").is_some() && saved.get("channels").is_some() {
+                        saved
+                    } else {
+                        Self::default_identity()
+                    };
+                    let id_key = "local:default".to_string();
+                    let mut identities = serde_json::Map::new();
+                    identities.insert(id_key.clone(), identity.clone());
+                    Ok(json!({
+                        "identity": identity,
+                        "identities": identities,
+                        "lastIdentity": id_key
+                    }))
+                }
+                "status" => {
+                    let map = self.channels.lock().await;
+                    let channels: Vec<Value> = (1..=8)
+                        .map(|cid| {
+                            let key = format!("ch{cid}");
+                            let running = map.contains_key(&key);
+                            json!({
+                                "cid": cid,
+                                "running": running,
+                                "clients": 0,
+                                "rx": 0,
+                                "tx": 0
+                            })
+                        })
+                        .collect();
+                    let active: Vec<Value> = map
                         .values()
                         .map(|c| json!({ "id": c.config.id, "serialPath": c.config.serial_path, "tcpPort": c.config.tcp_port, "running": true }))
                         .collect();
-                    Ok(json!({ "config": config, "active": active }))
+                    Ok(json!({
+                        "channels": channels,
+                        "active": active,
+                        "remoteServerRunning": false,
+                        "remoteClientRunning": false,
+                        "identity": "local:default"
+                    }))
                 }
                 "config:set" => {
                     self.store.set_section("bridge", payload.clone()).await?;
-                    Ok(payload)
+                    Ok(json!({ "ok": true }))
                 }
+                "config:list-identities" => Ok(json!({ "identities": ["local:default"] })),
                 "list" => {
-                    let ports: Vec<String> = serialport::available_ports()
+                    let ports: Vec<Value> = serialport::available_ports()
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|p| p.port_name)
+                        .map(|p| {
+                            let friendly = match p.port_type {
+                                serialport::SerialPortType::UsbPort(u) => u
+                                    .product
+                                    .unwrap_or_else(|| p.port_name.clone()),
+                                _ => p.port_name.clone(),
+                            };
+                            json!({ "path": p.port_name, "friendlyName": friendly })
+                        })
                         .collect();
-                    Ok(json!(ports))
+                    Ok(Value::Array(ports))
                 }
-                "list-ips" => Ok(json!(["0.0.0.0", "127.0.0.1"])),
+                "list-ips" => Ok(json!({
+                    "ips": [{ "address": "127.0.0.1", "name": "Loopback" }],
+                    "egress": "127.0.0.1"
+                })),
                 "start" => {
-                    let cfg: BridgeChannelConfig = serde_json::from_value(payload)?;
+                    let cfg = Self::parse_channel_config(&payload)?;
                     self.start_channel(cfg).await
                 }
                 "stop" => {
                     let id = payload
                         .get("id")
                         .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| payload.get("cid").and_then(Value::as_u64).map(|c| format!("ch{c}")))
                         .unwrap_or_default();
-                    self.channels.lock().await.remove(id);
+                    self.channels.lock().await.remove(&id);
                     Ok(json!({ "ok": true }))
                 }
                 "stop-all" => {

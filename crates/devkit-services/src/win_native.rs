@@ -1,5 +1,7 @@
 use crate::config_store::ConfigStore;
-use crate::{BoxFuture, ToolService};
+#[cfg(windows)]
+use crate::ToolEvent;
+use crate::{BoxFuture, EventSink, ToolService};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -181,18 +183,36 @@ pub async fn run_macro_steps(
 
 #[cfg(windows)]
 mod win_impl {
-    use super::RgbColor;
+    use super::{MacroPerformer, RgbColor};
     use anyhow::Result;
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
+
+    pub fn input_struct_size() -> usize {
+        std::mem::size_of::<INPUT>()
+    }
+
+    fn normalize_virtual_point(x: i32, y: i32) -> (i32, i32) {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2);
+            let ax = ((i64::from(x - vx) * 65535) / i64::from(vw - 1)).clamp(0, 65535) as i32;
+            let ay = ((i64::from(y - vy) * 65535) / i64::from(vh - 1)).clamp(0, 65535) as i32;
+            (ax, ay)
+        }
+    }
 
     pub fn sample_pixel_at(x: i32, y: i32) -> Result<RgbColor> {
         unsafe {
@@ -217,7 +237,7 @@ mod win_impl {
         }
     }
 
-    pub fn inject_key_tap(vk: u16) -> bool {
+    pub fn inject_key_down(vk: u16) -> bool {
         unsafe {
             let down = INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -228,6 +248,12 @@ mod win_impl {
                     },
                 },
             };
+            SendInput(&[down], std::mem::size_of::<INPUT>() as i32) == 1
+        }
+    }
+
+    pub fn inject_key_up(vk: u16) -> bool {
+        unsafe {
             let up = INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -238,34 +264,54 @@ mod win_impl {
                     },
                 },
             };
-            SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32) == 2
+            SendInput(&[up], std::mem::size_of::<INPUT>() as i32) == 1
         }
     }
 
-    pub fn inject_mouse_click(x: i32, y: i32) -> bool {
-        unsafe {
-            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-            let ax = (x as i64 * 65535 / w as i64) as i32;
-            let ay = (y as i64 * 65535 / h as i64) as i32;
-            let mk = |flags| INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: ax,
-                        dy: ay,
-                        dwFlags: flags,
-                        ..Default::default()
-                    },
+    pub fn inject_key_tap(vk: u16) -> bool {
+        inject_key_down(vk) && inject_key_up(vk)
+    }
+
+    pub fn inject_mouse_move(x: i32, y: i32) -> bool {
+        let (ax, ay) = normalize_virtual_point(x, y);
+        let mv = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ..Default::default()
                 },
-            };
-            let inputs = [
-                mk(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE),
-                mk(MOUSEEVENTF_LEFTDOWN),
-                mk(MOUSEEVENTF_LEFTUP),
-            ];
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 3
-        }
+            },
+        };
+        unsafe { SendInput(&[mv], std::mem::size_of::<INPUT>() as i32) == 1 }
+    }
+
+    pub fn inject_mouse_click(x: i32, y: i32, button: &str) -> bool {
+        let (ax, ay) = normalize_virtual_point(x, y);
+        let (down_flag, up_flag) = match button {
+            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+        let mk = |flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        let inputs = [
+            mk(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
+            mk(down_flag),
+            mk(up_flag),
+        ];
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 3 }
     }
 
     pub fn inject_unicode_text(text: &str) -> bool {
@@ -297,6 +343,26 @@ mod win_impl {
         }
         unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
     }
+
+    pub struct Win32MacroPerformer;
+
+    impl MacroPerformer for Win32MacroPerformer {
+        fn key_down(&self, vk: u16) {
+            let _ = inject_key_down(vk);
+        }
+        fn key_up(&self, vk: u16) {
+            let _ = inject_key_up(vk);
+        }
+        fn mouse_click(&self, x: i32, y: i32, button: &str) {
+            let _ = inject_mouse_click(x, y, button);
+        }
+        fn inject_text(&self, text: &str) {
+            let _ = inject_unicode_text(text);
+        }
+        fn sample_pixel(&self, x: i32, y: i32) -> Result<RgbColor> {
+            sample_pixel_at(x, y)
+        }
+    }
 }
 
 pub struct InputService;
@@ -310,11 +376,33 @@ impl ToolService for InputService {
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             match action {
-                "selftest" => Ok(json!({
-                    "platform": std::env::consts::OS,
-                    "sendInputLoaded": cfg!(windows),
-                    "uiohookLoaded": cfg!(windows)
-                })),
+                "selftest" => {
+                    #[cfg(windows)]
+                    let input_size = win_impl::input_struct_size();
+                    #[cfg(not(windows))]
+                    let input_size = 0usize;
+                    Ok(json!({
+                        "platform": std::env::consts::OS,
+                        "koffiLoaded": cfg!(windows),
+                        "sendInputLoaded": cfg!(windows),
+                        "sendInputResolved": cfg!(windows),
+                        "inputStructSize": input_size,
+                        "uiohookLoaded": cfg!(windows)
+                    }))
+                }
+                "inject:move" => {
+                    #[cfg(windows)]
+                    {
+                        let x = payload.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+                        let y = payload.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+                        Ok(json!({ "ok": win_impl::inject_mouse_move(x, y) }))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = payload;
+                        Err(anyhow!("键鼠注入仅在 Windows (Tier 1) 平台受支持"))
+                    }
+                }
                 "inject:key" => {
                     #[cfg(windows)]
                     {
@@ -332,7 +420,11 @@ impl ToolService for InputService {
                     {
                         let x = payload.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
                         let y = payload.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
-                        Ok(json!({ "ok": win_impl::inject_mouse_click(x, y) }))
+                        let button = payload
+                            .get("button")
+                            .and_then(Value::as_str)
+                            .unwrap_or("left");
+                        Ok(json!({ "ok": win_impl::inject_mouse_click(x, y, button) }))
                     }
                     #[cfg(not(windows))]
                     {
@@ -376,11 +468,13 @@ impl ToolService for ColorService {
                     #[cfg(windows)]
                     {
                         let (x, y, c) = win_impl::sample_cursor_pixel()?;
+                        let hex = c.to_hex();
                         Ok(json!({
                             "ok": true,
                             "x": x,
                             "y": y,
-                            "hex": c.to_hex(),
+                            "color": hex,
+                            "hex": hex,
                             "r": c.r,
                             "g": c.g,
                             "b": c.b
@@ -397,18 +491,103 @@ impl ToolService for ColorService {
     }
 }
 
+fn parse_hex_color(s: &str) -> Option<RgbColor> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(RgbColor { r, g, b })
+}
+
+fn convert_frontend_steps(raw_steps: &[Value]) -> Vec<MacroStep> {
+    let mut out = Vec::new();
+    for s in raw_steps {
+        if !s.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+            continue;
+        }
+        match s.get("type").and_then(Value::as_str).unwrap_or("") {
+            "delay" => {
+                let ms = s.get("delayMs").and_then(Value::as_u64).unwrap_or(0);
+                out.push(MacroStep::Delay { ms });
+            }
+            "text" => {
+                if let Some(t) = s.get("text").and_then(Value::as_str) {
+                    out.push(MacroStep::Text { text: t.to_string() });
+                }
+            }
+            "wait-color" => {
+                if let Some(w) = s.get("wait") {
+                    let x = w.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    let y = w.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    let target = w
+                        .get("color")
+                        .and_then(Value::as_str)
+                        .and_then(parse_hex_color)
+                        .unwrap_or(RgbColor { r: 0, g: 0, b: 0 });
+                    let tolerance = w.get("tolerance").and_then(Value::as_u64).unwrap_or(10) as u8;
+                    let timeout_ms = w.get("timeoutMs").and_then(Value::as_u64).unwrap_or(5000);
+                    out.push(MacroStep::WaitColor {
+                        x,
+                        y,
+                        target,
+                        tolerance,
+                        timeout_ms,
+                    });
+                }
+            }
+            "input" => {
+                if let Some(d) = s.get("data") {
+                    match d.get("kind").and_then(Value::as_str).unwrap_or("") {
+                        "key" => {
+                            let vk = d.get("vk").and_then(Value::as_u64).unwrap_or(0) as u16;
+                            if d.get("down").and_then(Value::as_bool).unwrap_or(true) {
+                                out.push(MacroStep::KeyDown { vk });
+                            } else {
+                                out.push(MacroStep::KeyUp { vk });
+                            }
+                        }
+                        "mouse" => {
+                            let x = d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+                            let y = d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+                            let button = d
+                                .get("button")
+                                .and_then(Value::as_str)
+                                .unwrap_or("left")
+                                .to_string();
+                            if d.get("action").and_then(Value::as_str) == Some("down") {
+                                out.push(MacroStep::MouseClick { x, y, button });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub struct MacroService {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
     tracker: Mutex<PressedStateTracker>,
     cancel_flag: Arc<AtomicBool>,
+    playing: Arc<AtomicBool>,
 }
 
 impl MacroService {
-    pub fn new(store: Arc<ConfigStore>) -> Self {
+    pub fn new(sink: Arc<dyn EventSink>, store: Arc<ConfigStore>) -> Self {
         Self {
+            sink,
             store,
             tracker: Mutex::new(PressedStateTracker::default()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            playing: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -416,22 +595,176 @@ impl MacroService {
 impl ToolService for MacroService {
     fn invoke<'a>(
         &'a self,
-        _panel_id: &'a str,
+        panel_id: &'a str,
         action: &'a str,
         payload: Value,
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             match action {
-                "attach" | "macro:list" => {
+                "attach" => {
+                    let settings = self.store.get_section("macroSettings", Value::Null).await;
+                    Ok(json!({ "ok": true, "settings": settings }))
+                }
+                "settings:set" => {
+                    if let Some(s) = payload.get("settings") {
+                        self.store.set_section("macroSettings", s.clone()).await?;
+                    }
+                    Ok(json!({ "ok": true, "results": [] }))
+                }
+                "macro:list" => {
                     let macros = self.store.get_section("macros", json!([])).await;
-                    Ok(json!({ "ok": true, "macros": macros }))
+                    if macros.is_array() {
+                        Ok(macros)
+                    } else {
+                        Ok(json!([]))
+                    }
                 }
                 "macro:save" => {
-                    self.store.set_section("macros", payload.clone()).await?;
+                    let Some(macro_val) = payload.get("macro").cloned() else {
+                        return Ok(json!({ "ok": false, "error": "缺少宏数据" }));
+                    };
+                    let orig = payload
+                        .get("originalFilename")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let name = macro_val
+                        .pointer("/meta/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("macro");
+                    let safe: String = name
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                        .take(40)
+                        .collect();
+                    let filename = orig.clone().unwrap_or_else(|| {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        format!("{safe}-{ts}.json")
+                    });
+                    let mut list = self
+                        .store
+                        .get_section("macros", json!([]))
+                        .await
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    list.retain(|item| {
+                        let f = item.get("filename").and_then(Value::as_str);
+                        f != Some(filename.as_str()) && orig.as_deref().is_none_or(|o| f != Some(o))
+                    });
+                    list.push(json!({ "filename": filename, "macro": macro_val }));
+                    self.store.set_section("macros", Value::Array(list)).await?;
+                    Ok(json!({ "ok": true, "filename": filename }))
+                }
+                "macro:delete" => {
+                    if let Some(filename) = payload.get("filename").and_then(Value::as_str) {
+                        let mut list = self
+                            .store
+                            .get_section("macros", json!([]))
+                            .await
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        list.retain(|item| item.get("filename").and_then(Value::as_str) != Some(filename));
+                        self.store.set_section("macros", Value::Array(list)).await?;
+                    }
                     Ok(json!({ "ok": true }))
+                }
+                "macro:pick-point" => {
+                    #[cfg(windows)]
+                    {
+                        let (x, y, c) = win_impl::sample_cursor_pixel()?;
+                        Ok(json!({ "x": x, "y": y, "color": c.to_hex() }))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        Err(anyhow!("取点取色仅在 Windows (Tier 1) 平台受支持"))
+                    }
+                }
+                "play:start" => {
+                    if self.playing.swap(true, Ordering::SeqCst) {
+                        return Ok(json!({ "ok": false, "error": "宏正在回放中" }));
+                    }
+                    let raw_steps = payload
+                        .pointer("/macro/steps")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let steps = convert_frontend_steps(&raw_steps);
+                    let speed = payload.get("speed").and_then(Value::as_f64).unwrap_or(1.0);
+                    let loops = payload.get("loops").and_then(Value::as_u64).unwrap_or(1) as u32;
+                    self.cancel_flag.store(false, Ordering::SeqCst);
+
+                    #[cfg(windows)]
+                    {
+                        let cancel = self.cancel_flag.clone();
+                        let playing = self.playing.clone();
+                        let sink = self.sink.clone();
+                        let pid = panel_id.to_string();
+                        let total = steps.len();
+                        tokio::spawn(async move {
+                            let started = Instant::now();
+                            sink.emit(ToolEvent {
+                                tool: "macro".into(),
+                                panel_id: pid.clone(),
+                                event_type: "play".into(),
+                                payload: json!({
+                                    "running": true,
+                                    "loop": 1,
+                                    "loops": loops.max(1),
+                                    "index": 0,
+                                    "total": total
+                                }),
+                            });
+                            let performer = win_impl::Win32MacroPerformer;
+                            let res = run_macro_steps(&steps, loops, speed, cancel.clone(), &performer).await;
+                            playing.store(false, Ordering::SeqCst);
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let result_payload = match res {
+                                Ok(_) => json!({
+                                    "completed": true,
+                                    "stopped": false,
+                                    "error": Value::Null,
+                                    "elapsedMs": elapsed_ms
+                                }),
+                                Err(e) => {
+                                    let stopped = cancel.load(Ordering::Relaxed);
+                                    json!({
+                                        "completed": false,
+                                        "stopped": stopped,
+                                        "error": if stopped { Value::Null } else { Value::String(e.to_string()) },
+                                        "elapsedMs": elapsed_ms
+                                    })
+                                }
+                            };
+                            sink.emit(ToolEvent {
+                                tool: "macro".into(),
+                                panel_id: pid,
+                                event_type: "play".into(),
+                                payload: json!({
+                                    "running": false,
+                                    "loop": loops.max(1),
+                                    "loops": loops.max(1),
+                                    "index": total,
+                                    "total": total,
+                                    "result": result_payload
+                                }),
+                            });
+                        });
+                        Ok(json!({ "ok": true, "playing": true }))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (panel_id, steps, speed, loops);
+                        self.playing.store(false, Ordering::SeqCst);
+                        Ok(json!({ "ok": false, "error": "宏回放仅在 Windows (Tier 1) 平台受支持" }))
+                    }
                 }
                 "play:stop" => {
                     self.cancel_flag.store(true, Ordering::Relaxed);
+                    self.playing.store(false, Ordering::SeqCst);
                     let (released_keys, released_buttons) = self.tracker.lock().await.drain_all();
                     Ok(json!({
                         "ok": true,
@@ -440,7 +773,7 @@ impl ToolService for MacroService {
                         "releasedButtons": released_buttons
                     }))
                 }
-                "play:status" => Ok(json!({ "playing": false })),
+                "play:status" => Ok(json!({ "playing": self.playing.load(Ordering::Relaxed) })),
                 "record:status" => Ok(json!({ "recording": false })),
                 _ => Ok(json!({ "ok": true })),
             }
@@ -511,5 +844,54 @@ mod tests {
         assert!(res.is_err());
         // 即使等待颜色超时失败，按下的 Shift (0x10) 也必须被自动释放
         assert_eq!(*perf.ups.lock().unwrap(), vec![0x10]);
+    }
+
+    #[tokio::test]
+    async fn macro_service_lists_saves_and_deletes_array_items() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: crate::ToolEvent) {}
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "devkit-macro-test-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(ConfigStore::new(tmp.clone()));
+        let svc = MacroService::new(Arc::new(NoopSink), store);
+
+        let initial = svc.invoke("m1", "macro:list", Value::Null).await.unwrap();
+        assert!(initial.is_array());
+        assert_eq!(initial.as_array().unwrap().len(), 0);
+
+        let saved = svc
+            .invoke(
+                "m1",
+                "macro:save",
+                json!({
+                    "macro": {
+                        "version": 1,
+                        "meta": { "name": "Demo", "hotkey": "", "createdAt": 1, "updatedAt": 1 },
+                        "steps": [{ "id": "s1", "type": "delay", "delayMs": 10, "enabled": true, "segment": "default" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["ok"], true);
+        let fname = saved["filename"].as_str().unwrap().to_string();
+
+        let listed = svc.invoke("m1", "macro:list", Value::Null).await.unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["filename"], fname);
+
+        svc.invoke("m1", "macro:delete", json!({ "filename": fname }))
+            .await
+            .unwrap();
+        let after = svc.invoke("m1", "macro:list", Value::Null).await.unwrap();
+        assert_eq!(after.as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_file(tmp);
     }
 }

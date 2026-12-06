@@ -25,7 +25,11 @@ pub fn satisfies_min_version(current: &str, min_required: &str) -> bool {
     let Ok(min) = Version::parse(min_required.trim_start_matches('v')) else {
         return false;
     };
-    cur >= min
+    if min.pre.is_empty() {
+        (cur.major, cur.minor, cur.patch) >= (min.major, min.minor, min.patch)
+    } else {
+        cur >= min
+    }
 }
 
 pub fn is_safe_relative_entry(entry: &str) -> bool {

@@ -11,6 +11,7 @@ devkit-plugins = { path = "../devkit-plugins" }
 devkit-updater = { path = "../devkit-updater" }
 dirs.workspace = true
 portable-pty.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true

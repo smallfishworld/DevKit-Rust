@@ -1,5 +1,5 @@
 use crate::config_store::ConfigStore;
-use crate::{BoxFuture, EventSink, ToolEvent, ToolService};
+use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_core::plugin_contract::{validate_manifest_v2, PluginManifestV2};
 use devkit_plugins::bridge::{StreamHub, Transport};
@@ -29,9 +29,33 @@ pub struct InstalledPluginRecord {
 pub struct PluginInstanceRecord {
     pub id: String,
     pub plugin_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub auto_enabled: bool,
+    #[serde(default)]
     pub config: Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl InstalledPluginRecord {
+    fn to_descriptor_value(&self) -> Value {
+        let mut obj = serde_json::to_value(&self.manifest).unwrap_or_else(|_| json!({}));
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("rootDir".into(), Value::String(self.root_dir.clone()));
+            map.insert("sourceLabel".into(), Value::String(self.source_label.clone()));
+            map.entry("actions".to_string()).or_insert_with(|| json!([]));
+            map.entry("configSchema".to_string()).or_insert_with(|| json!([]));
+        }
+        obj
+    }
 }
 
 struct ActiveBinding {
@@ -46,6 +70,7 @@ struct ActiveBinding {
 pub struct PluginsService {
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
+    ui: Arc<dyn HostUiBridge>,
     host_version: String,
     stream_hub: Arc<Mutex<StreamHub>>,
     bindings: Mutex<HashMap<String, ActiveBinding>>,
@@ -57,11 +82,13 @@ impl PluginsService {
     pub fn new(
         sink: Arc<dyn EventSink>,
         store: Arc<ConfigStore>,
+        ui: Arc<dyn HostUiBridge>,
         stream_hub: Arc<Mutex<StreamHub>>,
     ) -> Self {
         Self {
             sink,
             store,
+            ui,
             host_version: env!("CARGO_PKG_VERSION").to_string(),
             stream_hub,
             bindings: Mutex::new(HashMap::new()),
@@ -157,7 +184,7 @@ impl PluginsService {
         list.push(record.clone());
         self.save_plugins(&list).await?;
 
-        Ok(json!({ "ok": true, "plugin": record }))
+        Ok(json!({ "ok": true, "plugin": record.to_descriptor_value() }))
     }
 
     async fn bind_instance(&self, instance_id: &str, transport_str: &str, panel_id: &str) -> Result<Value> {
@@ -278,6 +305,7 @@ impl ToolService for PluginsService {
                                 "transport": b.transport,
                                 "panelId": b.panel_id,
                                 "connectionId": b.connection_id,
+                                "bound": true,
                                 "state": "running"
                             })
                         })
@@ -286,10 +314,7 @@ impl ToolService for PluginsService {
                     let snap = PluginSnapshot {
                         ok: true,
                         host_version: self.host_version.clone(),
-                        plugins: plugins
-                            .into_iter()
-                            .filter_map(|p| serde_json::to_value(p).ok())
-                            .collect(),
+                        plugins: plugins.into_iter().map(|p| p.to_descriptor_value()).collect(),
                         instances: instances
                             .into_iter()
                             .filter_map(|i| serde_json::to_value(i).ok())
@@ -300,6 +325,23 @@ impl ToolService for PluginsService {
                     };
                     Ok(serde_json::to_value(snap)?)
                 }
+                "install:file" => {
+                    let picked = self
+                        .ui
+                        .pick_file(
+                            "选择插件 manifest.json 文件",
+                            vec![("Plugin Manifest".into(), vec!["json".into()])],
+                        )
+                        .await;
+                    let Some(file_path) = picked else {
+                        return Ok(json!({ "ok": false, "code": "CANCELLED" }));
+                    };
+                    let dir = Path::new(&file_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or(file_path);
+                    self.install_dir(&dir).await
+                }
                 "install:dir" => {
                     let dir = payload
                         .get("dir")
@@ -307,7 +349,7 @@ impl ToolService for PluginsService {
                         .ok_or_else(|| anyhow!("缺少插件目录路径"))?;
                     self.install_dir(dir).await
                 }
-                "uninstall" => {
+                "uninstall" | "remove" => {
                     let plugin_id = payload
                         .get("pluginId")
                         .and_then(Value::as_str)
@@ -330,7 +372,42 @@ impl ToolService for PluginsService {
                     Ok(json!({ "ok": true }))
                 }
                 "instance:save" => {
-                    let rec: PluginInstanceRecord = serde_json::from_value(payload)?;
+                    let inner = payload.get("instance").cloned().unwrap_or(payload);
+                    let plugin_id = inner
+                        .get("pluginId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少 pluginId"))?
+                        .to_string();
+                    let id = inner
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0);
+                            format!("inst-{ts}")
+                        });
+                    let label = inner
+                        .get("label")
+                        .or_else(|| inner.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(&plugin_id)
+                        .to_string();
+                    let rec = PluginInstanceRecord {
+                        id,
+                        plugin_id,
+                        label: label.clone(),
+                        name: label,
+                        enabled: inner.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        auto_enabled: inner
+                            .get("autoEnabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        config: inner.get("config").cloned().unwrap_or_else(|| json!({})),
+                    };
                     let mut list = self.load_instances().await;
                     list.retain(|i| i.id != rec.id);
                     list.push(rec.clone());
@@ -339,7 +416,8 @@ impl ToolService for PluginsService {
                 }
                 "instance:delete" => {
                     let id = payload
-                        .get("id")
+                        .get("instanceId")
+                        .or_else(|| payload.get("id"))
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow!("缺少实例 id"))?;
                     let mut list = self.load_instances().await;
@@ -363,7 +441,7 @@ impl ToolService for PluginsService {
                         .unwrap_or(panel_id);
                     self.bind_instance(instance_id, transport, target_panel).await
                 }
-                "unbind" => {
+                "unbind" | "stop" => {
                     let instance_id = payload
                         .get("instanceId")
                         .and_then(Value::as_str)
@@ -377,7 +455,7 @@ impl ToolService for PluginsService {
                     self.emit_status(instance_id, "stopped", None, None);
                     Ok(json!({ "ok": true }))
                 }
-                "action:run" => {
+                "action:run" | "run" => {
                     let instance_id = payload
                         .get("instanceId")
                         .and_then(Value::as_str)
@@ -429,6 +507,101 @@ impl ToolService for PluginsService {
                     Ok(json!({ "ok": true }))
                 }
                 "sources:list" => {
+                    let sources = self.store.get_section("pluginSources", json!([])).await;
+                    Ok(json!({
+                        "ok": true,
+                        "hostVersion": self.host_version,
+                        "sources": sources
+                    }))
+                }
+                "sources:add" => {
+                    let name = payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let url = payload
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if name.is_empty() || url.is_empty() {
+                        return Ok(json!({ "ok": false, "error": "扩展源名称与地址不能为空" }));
+                    }
+                    let mut list = self
+                        .store
+                        .get_section("pluginSources", json!([]))
+                        .await
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    list.push(json!({
+                        "id": format!("src-{ts}"),
+                        "name": name,
+                        "url": url,
+                        "official": false,
+                        "enabled": true,
+                        "entries": []
+                    }));
+                    self.store
+                        .set_section("pluginSources", Value::Array(list.clone()))
+                        .await?;
+                    Ok(json!({
+                        "ok": true,
+                        "hostVersion": self.host_version,
+                        "sources": list
+                    }))
+                }
+                "sources:toggle" => {
+                    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                    let enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    let mut list = self
+                        .store
+                        .get_section("pluginSources", json!([]))
+                        .await
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    for s in &mut list {
+                        if s.get("id").and_then(Value::as_str) == Some(id) {
+                            if let Some(m) = s.as_object_mut() {
+                                m.insert("enabled".into(), Value::Bool(enabled));
+                            }
+                        }
+                    }
+                    self.store
+                        .set_section("pluginSources", Value::Array(list.clone()))
+                        .await?;
+                    Ok(json!({
+                        "ok": true,
+                        "hostVersion": self.host_version,
+                        "sources": list
+                    }))
+                }
+                "sources:remove" => {
+                    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                    let mut list = self
+                        .store
+                        .get_section("pluginSources", json!([]))
+                        .await
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    list.retain(|s| s.get("id").and_then(Value::as_str) != Some(id));
+                    self.store
+                        .set_section("pluginSources", Value::Array(list.clone()))
+                        .await?;
+                    Ok(json!({
+                        "ok": true,
+                        "hostVersion": self.host_version,
+                        "sources": list
+                    }))
+                }
+                "sources:refresh" => {
                     let sources = self.store.get_section("pluginSources", json!([])).await;
                     Ok(json!({
                         "ok": true,
@@ -497,7 +670,12 @@ mod tests {
 
         let store = Arc::new(ConfigStore::new(root.join("config.json")));
         let hub = Arc::new(Mutex::new(StreamHub::new()));
-        let svc = PluginsService::new(Arc::new(NoopSink), store, hub);
+        let svc = PluginsService::new(
+            Arc::new(NoopSink),
+            store,
+            Arc::new(crate::NoopHostUiBridge),
+            hub,
+        );
 
         let installed = svc
             .invoke("app", "install:dir", json!({ "dir": pdir.to_string_lossy() }))

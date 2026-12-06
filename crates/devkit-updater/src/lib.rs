@@ -24,7 +24,17 @@ pub struct UpdateState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_code: Option<String>,
 }
 
 impl UpdateState {
@@ -36,7 +46,12 @@ impl UpdateState {
             format,
             release: None,
             mirror: None,
+            source: None,
+            received: None,
+            speed: None,
+            installable: None,
             message: None,
+            message_code: None,
         }
     }
 }

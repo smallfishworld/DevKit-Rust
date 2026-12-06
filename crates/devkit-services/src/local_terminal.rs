@@ -1,10 +1,19 @@
 use crate::config_store::ConfigStore;
+use crate::term_history::{
+    append_log_line, create_session_log, pick_history_file, query_history_page, save_history_file,
+};
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
+use devkit_core::logtext::clean_log_body;
+use devkit_core::terminal_stream::OutputWindow;
+use devkit_core::vtguard::VtGuard;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 
@@ -12,13 +21,20 @@ struct PtySession {
     master: Box<dyn MasterPty + Send>,
     writer: Arc<StdMutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
+    generation: String,
+    output_window: Arc<StdMutex<OutputWindow>>,
+    log_path: PathBuf,
+    log_file: Arc<StdMutex<File>>,
 }
+
+static GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub struct LocalTerminalService {
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
     ui: Arc<dyn HostUiBridge>,
     sessions: Mutex<HashMap<String, PtySession>>,
+    picked_history: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl LocalTerminalService {
@@ -32,23 +48,54 @@ impl LocalTerminalService {
             store,
             ui,
             sessions: Mutex::new(HashMap::new()),
+            picked_history: Mutex::new(HashMap::new()),
         }
     }
 
     fn detect_profiles() -> Vec<Value> {
         #[cfg(target_os = "windows")]
         {
-            vec![
-                json!({ "id": "powershell", "label": "PowerShell", "command": "powershell.exe", "args": ["-NoLogo"], "available": true }),
-                json!({ "id": "cmd", "label": "Command Prompt", "command": "cmd.exe", "args": [], "available": true }),
-            ]
+            let mut list = vec![
+                json!({ "id": "powershell", "name": "PowerShell", "label": "PowerShell", "kind": "windows", "command": "powershell.exe", "args": ["-NoLogo"], "available": true }),
+                json!({ "id": "cmd", "name": "Command Prompt", "label": "Command Prompt", "kind": "windows", "command": "cmd.exe", "args": [], "available": true }),
+            ];
+            let pwsh_candidates = [
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                r"C:\Program Files (x86)\PowerShell\7\pwsh.exe",
+            ];
+            if let Some(p) = pwsh_candidates.iter().find(|p| std::path::Path::new(p).is_file()) {
+                list.insert(
+                    0,
+                    json!({ "id": "pwsh", "name": "PowerShell 7", "label": "PowerShell 7", "kind": "windows", "command": p, "args": ["-NoLogo"], "available": true }),
+                );
+            }
+            let git_bash = std::env::var_os("PATH")
+                .into_iter()
+                .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+                .find_map(|dir| {
+                    let parent = dir.parent()?;
+                    let bash = parent.join("bin").join("bash.exe");
+                    if bash.is_file() { Some(bash) } else { None }
+                });
+            if let Some(bash) = git_bash {
+                list.push(json!({
+                    "id": "git-bash",
+                    "name": "Git Bash",
+                    "label": "Git Bash",
+                    "kind": "windows",
+                    "command": bash.to_string_lossy(),
+                    "args": ["--login", "-i"],
+                    "available": true
+                }));
+            }
+            list
         }
         #[cfg(not(target_os = "windows"))]
         {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
             vec![
-                json!({ "id": "default", "label": shell, "command": shell, "args": ["-l"], "available": true }),
-                json!({ "id": "sh", "label": "/bin/sh", "command": "/bin/sh", "args": [], "available": true }),
+                json!({ "id": "default", "name": shell, "label": shell, "kind": "unix", "command": shell, "args": ["-l"], "available": true }),
+                json!({ "id": "sh", "name": "/bin/sh", "label": "/bin/sh", "kind": "unix", "command": "/bin/sh", "args": [], "available": true }),
             ]
         }
     }
@@ -120,10 +167,22 @@ impl LocalTerminalService {
         let mut reader = pair.master.try_clone_reader()?;
         let writer = Arc::new(StdMutex::new(pair.master.take_writer()?));
 
+        let (log_path, raw_log_file) =
+            create_session_log(&self.store.data_dir().join("terminal-logs"), "pty", panel_id)?;
+        let log_file = Arc::new(StdMutex::new(raw_log_file));
+        let log_for_thread = log_file.clone();
+
         let sink = self.sink.clone();
         let pid = panel_id.to_string();
+        let generation = format!("lt-{}", GEN_COUNTER.fetch_add(1, Ordering::Relaxed));
+        let gen_for_thread = generation.clone();
+        let output_window = Arc::new(StdMutex::new(OutputWindow::new(128 * 1024, 2 * 1024 * 1024)));
+        let win_for_thread = output_window.clone();
+        #[cfg(windows)]
+        let writer_for_dsr = writer.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut vt_guard = VtGuard::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => {
@@ -136,13 +195,45 @@ impl LocalTerminalService {
                         break;
                     }
                     Ok(n) => {
-                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        sink.emit(ToolEvent {
-                            tool: "local-terminal".into(),
-                            panel_id: pid.clone(),
-                            event_type: "data".into(),
-                            payload: Value::String(text),
-                        });
+                        #[allow(unused_mut)]
+                        let mut raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        #[cfg(windows)]
+                        if raw.contains("\x1b[6n") {
+                            if let Ok(mut w) = writer_for_dsr.lock() {
+                                let _ = w.write_all(b"\x1b[1;1R");
+                                let _ = w.flush();
+                            }
+                            raw = raw.replace("\x1b[6n", "");
+                        }
+                        let clean = clean_log_body(&raw);
+                        if !clean.is_empty() {
+                            if let Ok(mut f) = log_for_thread.lock() {
+                                for line in clean.lines() {
+                                    if !line.trim().is_empty() {
+                                        append_log_line(&mut f, line);
+                                    }
+                                }
+                            }
+                        }
+                        let guarded = vt_guard.push(&raw);
+                        if !guarded.out.is_empty() {
+                            let frames = win_for_thread
+                                .lock()
+                                .map(|mut w| w.push(guarded.out))
+                                .unwrap_or_default();
+                            for frame in frames {
+                                sink.emit(ToolEvent {
+                                    tool: "local-terminal".into(),
+                                    panel_id: pid.clone(),
+                                    event_type: "data".into(),
+                                    payload: json!({
+                                        "generation": gen_for_thread,
+                                        "sequence": frame.seq,
+                                        "text": frame.text
+                                    }),
+                                });
+                            }
+                        }
                     }
                     Err(_) => {
                         sink.emit(ToolEvent {
@@ -161,6 +252,10 @@ impl LocalTerminalService {
             master: pair.master,
             writer,
             child,
+            generation,
+            output_window,
+            log_path,
+            log_file,
         };
         self.sessions.lock().await.insert(panel_id.to_string(), session);
 
@@ -213,6 +308,7 @@ impl ToolService for LocalTerminalService {
                 "write" => {
                     let data = payload
                         .as_str()
+                        .or_else(|| payload.get("text").and_then(Value::as_str))
                         .or_else(|| payload.get("data").and_then(Value::as_str))
                         .unwrap_or_default()
                         .to_string();
@@ -223,6 +319,31 @@ impl ToolService for LocalTerminalService {
                     if let Ok(mut w) = s.writer.lock() {
                         let _ = w.write_all(data.as_bytes());
                         let _ = w.flush();
+                    }
+                    Ok(json!({ "ok": true }))
+                }
+                "output:ack" => {
+                    let seq = payload
+                        .as_u64()
+                        .or_else(|| payload.get("sequence").and_then(Value::as_u64))
+                        .or_else(|| payload.get("seq").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    let map = self.sessions.lock().await;
+                    if let Some(s) = map.get(panel_id) {
+                        if let Ok(mut w) = s.output_window.lock() {
+                            for frame in w.ack(seq) {
+                                self.sink.emit(ToolEvent {
+                                    tool: "local-terminal".into(),
+                                    panel_id: panel_id.to_string(),
+                                    event_type: "data".into(),
+                                    payload: json!({
+                                        "generation": s.generation,
+                                        "sequence": frame.seq,
+                                        "text": frame.text
+                                    }),
+                                });
+                            }
+                        }
                     }
                     Ok(json!({ "ok": true }))
                 }
@@ -244,10 +365,53 @@ impl ToolService for LocalTerminalService {
                     self.kill_session(panel_id).await;
                     Ok(json!({ "ok": true }))
                 }
-                "output:reset" => Ok(json!({ "ok": true })),
+                "output:reset" => {
+                    {
+                        let map = self.sessions.lock().await;
+                        if let Some(s) = map.get(panel_id) {
+                            if let Ok(mut w) = s.output_window.lock() {
+                                w.clear();
+                            }
+                            if let Ok(mut f) = s.log_file.lock() {
+                                append_log_line(&mut f, "[CLEAR]");
+                            }
+                        }
+                    }
+                    self.sink.emit(ToolEvent {
+                        tool: "local-terminal".into(),
+                        panel_id: panel_id.to_string(),
+                        event_type: "output:reset".into(),
+                        payload: Value::Null,
+                    });
+                    Ok(json!({ "ok": true }))
+                }
+                "history:query" => {
+                    let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+                    let selected = payload.get("selected").and_then(Value::as_bool).unwrap_or(false);
+                    let path = if selected {
+                        self.picked_history.lock().await.get(panel_id).cloned()
+                    } else {
+                        self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone())
+                    };
+                    query_history_page(path.as_deref(), offset, query)
+                }
+                "history:pick" => {
+                    if let Some(path) = pick_history_file(self.ui.as_ref()).await {
+                        let s = path.to_string_lossy().into_owned();
+                        self.picked_history.lock().await.insert(panel_id.to_string(), path);
+                        Ok(json!({ "ok": true, "path": s }))
+                    } else {
+                        Ok(json!({ "ok": false, "code": "CANCELLED" }))
+                    }
+                }
+                "history:save" => {
+                    let path = self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone());
+                    save_history_file(self.ui.as_ref(), path.as_deref()).await
+                }
                 "cwd:pick" => {
                     if let Some(dir) = self.ui.pick_directory("选择本地终端工作目录").await {
-                        Ok(json!({ "ok": true, "cwd": dir }))
+                        Ok(json!({ "ok": true, "path": dir, "cwd": dir }))
                     } else {
                         Ok(json!({ "ok": false, "canceled": true }))
                     }
@@ -262,5 +426,48 @@ impl ToolService for LocalTerminalService {
             self.kill_session(panel_id).await;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoopHostUiBridge;
+
+    struct CaptureSink(Arc<StdMutex<Vec<ToolEvent>>>);
+    impl EventSink for CaptureSink {
+        fn emit(&self, event: ToolEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_terminal_spawns_shell_and_emits_output_frame() {
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = Arc::new(CaptureSink(events.clone()));
+        let store = Arc::new(ConfigStore::new(std::env::temp_dir().join("devkit-lt-test.json")));
+        let svc = LocalTerminalService::new(sink, store, Arc::new(NoopHostUiBridge));
+        let res = svc
+            .invoke("lt1", "start", json!({ "cols": 80, "rows": 24 }))
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        svc.invoke("lt1", "write", json!({ "text": "echo DEVKIT_PTY_OK\r" }))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        svc.dispose("lt1").await.unwrap();
+        let captured = events.lock().unwrap();
+        let joined: String = captured
+            .iter()
+            .filter(|e| e.event_type == "data")
+            .filter_map(|e| e.payload.get("text").and_then(Value::as_str))
+            .collect();
+        assert!(
+            joined.contains("DEVKIT_PTY_OK"),
+            "expected PTY output to contain DEVKIT_PTY_OK, got: {:?}",
+            &joined[..joined.len().min(300)]
+        );
     }
 }

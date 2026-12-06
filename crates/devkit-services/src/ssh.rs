@@ -1,12 +1,18 @@
 use crate::config_store::ConfigStore;
+use crate::term_history::{
+    append_log_line, create_session_log, pick_history_file, query_history_page, save_history_file,
+};
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
+use devkit_core::logtext::clean_log_body;
 use russh::client::{self, Handle};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh::{ChannelMsg, Disconnect};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 
@@ -32,6 +38,7 @@ enum SshCommand {
 struct SshSession {
     tx: mpsc::UnboundedSender<SshCommand>,
     task: JoinHandle<()>,
+    log_path: PathBuf,
 }
 
 pub struct SshService {
@@ -39,6 +46,7 @@ pub struct SshService {
     store: Arc<ConfigStore>,
     ui: Arc<dyn HostUiBridge>,
     sessions: Mutex<HashMap<String, SshSession>>,
+    picked_history: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl SshService {
@@ -52,17 +60,50 @@ impl SshService {
             store,
             ui,
             sessions: Mutex::new(HashMap::new()),
+            picked_history: Mutex::new(HashMap::new()),
         }
     }
 
     fn default_config() -> Value {
         json!({
-            "host": "",
-            "port": 22,
-            "username": "root",
-            "authType": "password",
-            "presets": []
+            "last": {
+                "host": "",
+                "port": 22,
+                "username": "root",
+                "authType": "password",
+                "password": "",
+                "privateKeyPath": ""
+            },
+            "sessions": [],
+            "termFont": "Consolas",
+            "termFontSize": 13,
+            "autoLog": true,
+            "showTime": false
         })
+    }
+
+    fn normalize_config(mut cfg: Value) -> Value {
+        if !cfg.is_object() {
+            return Self::default_config();
+        }
+        let obj = cfg.as_object_mut().unwrap();
+        if !obj.contains_key("sessions") || !obj["sessions"].is_array() {
+            obj.insert("sessions".into(), json!([]));
+        }
+        if !obj.contains_key("last") || !obj["last"].is_object() {
+            obj.insert(
+                "last".into(),
+                json!({
+                    "host": obj.get("host").and_then(Value::as_str).unwrap_or(""),
+                    "port": obj.get("port").and_then(Value::as_u64).unwrap_or(22),
+                    "username": obj.get("username").and_then(Value::as_str).unwrap_or("root"),
+                    "authType": obj.get("authType").and_then(Value::as_str).unwrap_or("password"),
+                    "password": "",
+                    "privateKeyPath": ""
+                }),
+            );
+        }
+        cfg
     }
 
     pub fn validate_preset(preset: &Value) -> Result<()> {
@@ -113,11 +154,24 @@ impl SshService {
         let mut handle: Handle<ClientHandler> =
             client::connect(config, (host.as_str(), port), ClientHandler).await?;
 
-        let auth_ok = if let Some(key_path) = payload
-            .get("privateKeyPath")
+        let auth_type = payload
+            .get("authType")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
+            .unwrap_or("password");
+        let use_key = auth_type == "privateKey"
+            || (auth_type.is_empty()
+                && payload
+                    .get("privateKeyPath")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()));
+
+        let auth_ok = if use_key {
+            let key_path = payload
+                .get("privateKeyPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("请选择私钥文件"))?;
             let passphrase = payload
                 .get("passphrase")
                 .and_then(Value::as_str)
@@ -153,11 +207,29 @@ impl SshService {
             .await?;
         channel.request_shell(false).await?;
 
+        let (log_path, raw_log_file) =
+            create_session_log(&self.store.data_dir().join("ssh-logs"), "ssh", panel_id)?;
+        let log_file = Arc::new(StdMutex::new(raw_log_file));
+        let log_for_task = log_file.clone();
+
         let (tx, mut rx) = mpsc::unbounded_channel::<SshCommand>();
         let sink = self.sink.clone();
         let pid = panel_id.to_string();
+        let gen_id = format!(
+            "ssh-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+
+        let rx_bytes = Arc::new(AtomicU64::new(0));
+        let tx_bytes = Arc::new(AtomicU64::new(0));
+        let rx_for_task = rx_bytes.clone();
+        let tx_for_task = tx_bytes.clone();
 
         let task = tokio::spawn(async move {
+            let mut seq: u64 = 0;
             loop {
                 tokio::select! {
                     Some(cmd) = rx.recv() => {
@@ -166,6 +238,18 @@ impl SshService {
                                 if channel.data(&bytes[..]).await.is_err() {
                                     break;
                                 }
+                                let total_tx = tx_for_task.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
+                                let total_rx = rx_for_task.load(Ordering::Relaxed);
+                                sink.emit(ToolEvent {
+                                    tool: "ssh".into(),
+                                    panel_id: pid.clone(),
+                                    event_type: "tx".into(),
+                                    payload: json!({
+                                        "bytes": bytes.len(),
+                                        "rxBytes": total_rx,
+                                        "txBytes": total_tx
+                                    }),
+                                });
                             }
                             SshCommand::Resize { cols, rows } => {
                                 let _ = channel.window_change(cols.max(10), rows.max(4), 0, 0).await;
@@ -180,27 +264,59 @@ impl SshService {
                     msg = channel.wait() => {
                         match msg {
                             Some(ChannelMsg::Data { data }) => {
+                                seq += 1;
+                                let total_rx = rx_for_task.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
+                                let total_tx = tx_for_task.load(Ordering::Relaxed);
+                                let text = String::from_utf8_lossy(&data).into_owned();
+                                let clean = clean_log_body(&text);
+                                if !clean.is_empty() {
+                                    if let Ok(mut f) = log_for_task.lock() {
+                                        for line in clean.lines() {
+                                            if !line.trim().is_empty() {
+                                                append_log_line(&mut f, line);
+                                            }
+                                        }
+                                    }
+                                }
                                 sink.emit(ToolEvent {
                                     tool: "ssh".into(),
                                     panel_id: pid.clone(),
                                     event_type: "data".into(),
-                                    payload: Value::String(String::from_utf8_lossy(&data).into_owned()),
+                                    payload: json!({
+                                        "generation": gen_id,
+                                        "sequence": seq,
+                                        "text": text,
+                                        "bytes": data.len(),
+                                        "rxBytes": total_rx,
+                                        "txBytes": total_tx
+                                    }),
                                 });
                             }
                             Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                seq += 1;
+                                let total_rx = rx_for_task.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
+                                let total_tx = tx_for_task.load(Ordering::Relaxed);
+                                let text = String::from_utf8_lossy(&data).into_owned();
                                 sink.emit(ToolEvent {
                                     tool: "ssh".into(),
                                     panel_id: pid.clone(),
                                     event_type: "data".into(),
-                                    payload: Value::String(String::from_utf8_lossy(&data).into_owned()),
+                                    payload: json!({
+                                        "generation": gen_id,
+                                        "sequence": seq,
+                                        "text": text,
+                                        "bytes": data.len(),
+                                        "rxBytes": total_rx,
+                                        "txBytes": total_tx
+                                    }),
                                 });
                             }
                             Some(ChannelMsg::Eof) | None => {
                                 sink.emit(ToolEvent {
                                     tool: "ssh".into(),
                                     panel_id: pid.clone(),
-                                    event_type: "close".into(),
-                                    payload: json!({ "reason": "eof" }),
+                                    event_type: "status".into(),
+                                    payload: json!({ "open": false }),
                                 });
                                 break;
                             }
@@ -211,10 +327,14 @@ impl SshService {
             }
         });
 
-        self.sessions
-            .lock()
-            .await
-            .insert(panel_id.to_string(), SshSession { tx, task });
+        self.sessions.lock().await.insert(
+            panel_id.to_string(),
+            SshSession {
+                tx,
+                task,
+                log_path,
+            },
+        );
 
         Ok(json!({ "ok": true, "connected": true, "host": host, "port": port }))
     }
@@ -230,7 +350,8 @@ impl ToolService for SshService {
         Box::pin(async move {
             match action {
                 "attach" => {
-                    let config = self.store.get_section("ssh", Self::default_config()).await;
+                    let raw = self.store.get_section("ssh", Self::default_config()).await;
+                    let config = Self::normalize_config(raw);
                     let connected = self.sessions.lock().await.contains_key(panel_id);
                     Ok(json!({ "config": config, "connected": connected }))
                 }
@@ -243,7 +364,10 @@ impl ToolService for SshService {
                     self.store.set_section("ssh", payload.clone()).await?;
                     Ok(payload)
                 }
-                "connect" => self.connect_session(panel_id, payload).await,
+                "connect" => match self.connect_session(panel_id, payload).await {
+                    Ok(v) => Ok(v),
+                    Err(e) => Ok(json!({ "ok": false, "error": e.to_string() })),
+                },
                 "close" => {
                     self.close_session(panel_id).await;
                     Ok(json!({ "ok": true }))
@@ -251,6 +375,7 @@ impl ToolService for SshService {
                 "write" => {
                     let data = payload
                         .as_str()
+                        .or_else(|| payload.get("text").and_then(Value::as_str))
                         .or_else(|| payload.get("data").and_then(Value::as_str))
                         .unwrap_or_default()
                         .as_bytes()
@@ -272,7 +397,40 @@ impl ToolService for SshService {
                     }
                     Ok(json!({ "ok": true }))
                 }
-                "output:reset" => Ok(json!({ "ok": true })),
+                "output:reset" => {
+                    self.sink.emit(ToolEvent {
+                        tool: "ssh".into(),
+                        panel_id: panel_id.to_string(),
+                        event_type: "output:reset".into(),
+                        payload: Value::Null,
+                    });
+                    Ok(json!({ "ok": true }))
+                }
+                "output:ack" => Ok(json!({ "ok": true })),
+                "history:query" => {
+                    let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+                    let selected = payload.get("selected").and_then(Value::as_bool).unwrap_or(false);
+                    let path = if selected {
+                        self.picked_history.lock().await.get(panel_id).cloned()
+                    } else {
+                        self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone())
+                    };
+                    query_history_page(path.as_deref(), offset, query)
+                }
+                "history:pick" => {
+                    if let Some(path) = pick_history_file(self.ui.as_ref()).await {
+                        let s = path.to_string_lossy().into_owned();
+                        self.picked_history.lock().await.insert(panel_id.to_string(), path);
+                        Ok(json!({ "ok": true, "path": s }))
+                    } else {
+                        Ok(json!({ "ok": false, "code": "CANCELLED" }))
+                    }
+                }
+                "history:save" | "log:mem-save" => {
+                    let path = self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone());
+                    save_history_file(self.ui.as_ref(), path.as_deref()).await
+                }
                 "pick-key" => {
                     if let Some(path) = self
                         .ui

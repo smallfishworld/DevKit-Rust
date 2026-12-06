@@ -121,14 +121,18 @@ pub fn choose_download_source(
     (official_url.to_string(), None)
 }
 
-/// 支持 HTTP Range 断点续传的下载与流式 SHA-256 校验
-pub async fn download_with_resume(
+/// 支持 HTTP Range 断点续传的流式下载与 SHA-256 校验（带进度回调）
+pub async fn download_with_resume_progress<F>(
     client: &reqwest::Client,
     url: &str,
     dest_part: &Path,
     expected_bytes: u64,
     expected_sha256: &str,
-) -> Result<()> {
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(u64, u64),
+{
     let existing = tokio::fs::metadata(dest_part)
         .await
         .map(|m| m.len())
@@ -139,7 +143,7 @@ pub async fn download_with_resume(
     if start > 0 {
         req = req.header("Range", format!("bytes={start}-"));
     }
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
     if !resp.status().is_success() {
         return Err(anyhow!("下载请求失败，状态码: {}", resp.status()));
     }
@@ -157,8 +161,13 @@ pub async fn download_with_resume(
         file.seek(std::io::SeekFrom::Start(start)).await?;
     }
 
-    let bytes = resp.bytes().await?;
-    file.write_all(&bytes).await?;
+    let mut received = start;
+    on_progress(received, expected_bytes);
+    while let Some(chunk) = resp.chunk().await? {
+        file.write_all(&chunk).await?;
+        received += chunk.len() as u64;
+        on_progress(received, expected_bytes);
+    }
     file.flush().await?;
     drop(file);
 
@@ -180,6 +189,18 @@ pub async fn download_with_resume(
         return Err(anyhow!("下载文件 SHA-256 校验失败"));
     }
     Ok(())
+}
+
+/// 支持 HTTP Range 断点续传的下载与流式 SHA-256 校验
+pub async fn download_with_resume(
+    client: &reqwest::Client,
+    url: &str,
+    dest_part: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<()> {
+    download_with_resume_progress(client, url, dest_part, expected_bytes, expected_sha256, |_, _| {})
+        .await
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ pub mod settings;
 pub mod sftp;
 pub mod ssh;
 pub mod stub_services;
+pub mod term_history;
 pub mod tftp;
 pub mod updates_service;
 pub mod win_native;
@@ -116,7 +117,10 @@ impl ServiceRegistry {
                 stream_hub.clone(),
             )),
         );
-        services.insert("logviewer".into(), Arc::new(logviewer::LogViewerService::new()));
+        services.insert(
+            "logviewer".into(),
+            Arc::new(logviewer::LogViewerService::new(store.clone(), ui.clone())),
+        );
         services.insert(
             "net".into(),
             Arc::new(net::NetService::new(sink.clone(), store.clone())),
@@ -144,19 +148,23 @@ impl ServiceRegistry {
             services.insert("color".into(), Arc::new(win_native::ColorService));
             services.insert(
                 "macro".into(),
-                Arc::new(win_native::MacroService::new(store.clone())),
+                Arc::new(win_native::MacroService::new(sink.clone(), store.clone())),
             );
         }
         services.insert(
             "quickcmds".into(),
-            Arc::new(stub_services::QuickCmdsService::new(store.clone())),
+            Arc::new(stub_services::QuickCmdsService::new(store.clone(), ui.clone())),
         );
-        services.insert("diff".into(), Arc::new(stub_services::DiffService));
+        services.insert(
+            "diff".into(),
+            Arc::new(stub_services::DiffService::new(ui.clone())),
+        );
         services.insert(
             "plugins".into(),
             Arc::new(plugins_service::PluginsService::new(
                 sink.clone(),
                 store.clone(),
+                ui.clone(),
                 stream_hub,
             )),
         );
@@ -238,6 +246,156 @@ mod tests {
             .await
             .unwrap();
         assert!(term["profiles"].is_array());
+
+        // Settings appearance + locale roundtrip
+        let ap = reg
+            .invoke(ToolInvokeRequest {
+                tool: "settings".into(),
+                action: "appearance:set".into(),
+                panel_id: "s1".into(),
+                payload: json!({ "uiTheme": "light", "terminalTheme": "devkit-light", "followSystem": true }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ap["uiTheme"], "light");
+        let loc = reg
+            .invoke(ToolInvokeRequest {
+                tool: "settings".into(),
+                action: "locale:set".into(),
+                panel_id: "s1".into(),
+                payload: json!({ "language": "en" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(loc, json!("en"));
+
+        // Diff UI contract: diff:text, diff:hex, read/write/stat, folder:scan & folder:sync
+        let td = reg
+            .invoke(ToolInvokeRequest {
+                tool: "diff".into(),
+                action: "diff:text".into(),
+                panel_id: "__diff__".into(),
+                payload: json!({
+                    "a": ["line1", "line2", "only_left"],
+                    "b": ["line1", "LINE2"],
+                    "opts": { "ignoreCase": true, "ignoreSpace": false }
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(td["same"], 1);
+        assert_eq!(td["minor"], 1);
+        assert_eq!(td["del"], 1);
+
+        let hd = reg
+            .invoke(ToolInvokeRequest {
+                tool: "diff".into(),
+                action: "diff:hex".into(),
+                panel_id: "__diff__".into(),
+                payload: json!({ "leftHex": "DE AD BE EF", "rightHex": "DE AD 00 EF" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(hd["diffCount"], 1);
+        assert_eq!(hd["identical"], false);
+
+        let tmp = std::env::temp_dir().join(format!("devkit_diff_e2e_{}", std::process::id()));
+        let left_dir = tmp.join("left");
+        let right_dir = tmp.join("right");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&left_dir).unwrap();
+        std::fs::create_dir_all(&right_dir).unwrap();
+        std::fs::write(left_dir.join("a.txt"), "hello").unwrap();
+        std::fs::write(right_dir.join("a.txt"), "hello").unwrap();
+        std::fs::write(left_dir.join("only_l.txt"), "from left").unwrap();
+
+        let scan = reg
+            .invoke(ToolInvokeRequest {
+                tool: "diff".into(),
+                action: "folder:scan".into(),
+                panel_id: "__diff__".into(),
+                payload: json!({ "left": left_dir.to_string_lossy(), "right": right_dir.to_string_lossy(), "filter": {} }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(scan["ok"], true);
+        assert_eq!(scan["counts"]["identical"], 1);
+        assert_eq!(scan["counts"]["only-left"], 1);
+
+        let sync = reg
+            .invoke(ToolInvokeRequest {
+                tool: "diff".into(),
+                action: "folder:sync".into(),
+                panel_id: "__diff__".into(),
+                payload: json!({
+                    "dir": "left-to-right",
+                    "op": "copy",
+                    "rel": "only_l.txt",
+                    "left": left_dir.to_string_lossy(),
+                    "right": right_dir.to_string_lossy()
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(sync["ok"], true);
+        assert_eq!(std::fs::read_to_string(right_dir.join("only_l.txt")).unwrap(), "from left");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Bridge UI contract: attach, list, list-ips, start/stop with cid
+        let br = reg
+            .invoke(ToolInvokeRequest {
+                tool: "bridge".into(),
+                action: "attach".into(),
+                panel_id: "b1".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert_eq!(br["identity"]["channels"].as_array().unwrap().len(), 8);
+        let br_ips = reg
+            .invoke(ToolInvokeRequest {
+                tool: "bridge".into(),
+                action: "list-ips".into(),
+                panel_id: "b1".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert!(br_ips["ips"].is_array());
+
+        // TFTP UI contract: config:get, list-ips
+        let tf_cfg = reg
+            .invoke(ToolInvokeRequest {
+                tool: "tftp".into(),
+                action: "config:get".into(),
+                panel_id: "tf1".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert!(tf_cfg["port"].is_u64());
+        let tf_ips = reg
+            .invoke(ToolInvokeRequest {
+                tool: "tftp".into(),
+                action: "list-ips".into(),
+                panel_id: "tf1".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert!(tf_ips["ips"].is_array());
+
+        // Net UI contract: attach returns normalized { config: { last } }
+        let net_cfg = reg
+            .invoke(ToolInvokeRequest {
+                tool: "net".into(),
+                action: "attach".into(),
+                panel_id: "n1".into(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert!(net_cfg["config"]["last"].is_object());
 
         let ports = reg
             .invoke(ToolInvokeRequest {

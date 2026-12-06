@@ -25,14 +25,41 @@ fn main() -> Result<()> {
         get_arg("--new-manifest")?,
     )?)?;
     let relaunch = get_arg("--relaunch").ok();
+    let wait_ms = get_arg("--wait-ms")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if wait_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms.min(10_000)));
+    }
 
-    let report = apply_portable_update(
-        &app_dir,
-        &staging_dir,
-        &backup_dir,
-        &old_manifest,
-        &new_manifest,
-    )?;
+    // Windows 下主进程退出释放 exe 句柄可能需要几百毫秒，遇到文件占用时自动短暂重试
+    let mut report = None;
+    let mut last_err = None;
+    for attempt in 0..10 {
+        match apply_portable_update(
+            &app_dir,
+            &staging_dir,
+            &backup_dir,
+            &old_manifest,
+            &new_manifest,
+        ) {
+            Ok(r) => {
+                report = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+        }
+    }
+    let report = match report {
+        Some(r) => r,
+        None => return Err(last_err.unwrap_or_else(|| anyhow!("便携更新失败"))),
+    };
 
     if let Some(leftover_dir) = report.leftover_backup_dir {
         let marker = app_dir.join(".devkit-leftover-backup");

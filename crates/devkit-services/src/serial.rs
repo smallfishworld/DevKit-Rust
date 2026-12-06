@@ -1,4 +1,5 @@
 use crate::config_store::ConfigStore;
+use crate::term_history::{pick_history_file, query_history_page, save_history_file};
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_core::codec::decode_bytes;
@@ -32,6 +33,8 @@ struct SerialSession {
     log_path: PathBuf,
     log_file: Arc<StdMutex<fs::File>>,
     connection_id: u64,
+    rx_bytes: Arc<std::sync::atomic::AtomicU64>,
+    tx_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub struct SerialService {
@@ -40,6 +43,7 @@ pub struct SerialService {
     ui: Arc<dyn HostUiBridge>,
     stream_hub: Arc<Mutex<StreamHub>>,
     sessions: Mutex<HashMap<String, SerialSession>>,
+    picked_history: Mutex<HashMap<String, PathBuf>>,
 }
 
 /// 清理超过指定保留月数的 DevKit 自动串口归档日志（跳过活跃会话日志与用户手动导出文件）
@@ -105,6 +109,7 @@ impl SerialService {
             ui,
             stream_hub,
             sessions: Mutex::new(HashMap::new()),
+            picked_history: Mutex::new(HashMap::new()),
         }
     }
 
@@ -254,6 +259,10 @@ impl SerialService {
         let win_clone = output_window.clone();
         let red_clone = redactor.clone();
         let log_clone = log_file.clone();
+        let rx_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let tx_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rx_clone = rx_bytes.clone();
+        let tx_clone = tx_bytes.clone();
         let sink = self.sink.clone();
         let pid = panel_id.to_string();
 
@@ -263,6 +272,8 @@ impl SerialService {
             while !stop_clone.load(Ordering::Relaxed) {
                 match reader.read(&mut buf) {
                     Ok(n) if n > 0 => {
+                        let total_rx = rx_clone.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                        let total_tx = tx_clone.load(Ordering::Relaxed);
                         let rx_ts = host_timestamp();
                         let enc = enc_clone
                             .lock()
@@ -293,9 +304,13 @@ impl SerialService {
                                     panel_id: pid.clone(),
                                     event_type: "data".into(),
                                     payload: json!({
+                                        "generation": format!("ser-{}", connection_id),
+                                        "sequence": frame.seq,
                                         "seq": frame.seq,
                                         "text": frame.text,
                                         "bytes": &buf[..n],
+                                        "rxBytes": total_rx,
+                                        "txBytes": total_tx,
                                         "vtStats": guarded.stats,
                                         "flow": stats
                                     }),
@@ -330,6 +345,8 @@ impl SerialService {
                 log_path: log_path.clone(),
                 log_file,
                 connection_id,
+                rx_bytes,
+                tx_bytes,
             },
         );
 
@@ -397,11 +414,19 @@ impl ToolService for SerialService {
                     Ok(json!({ "ok": true }))
                 }
                 "write" => {
-                    let text = payload
+                    let raw_text = payload
                         .as_str()
+                        .or_else(|| payload.get("text").and_then(Value::as_str))
                         .or_else(|| payload.get("data").and_then(Value::as_str))
-                        .unwrap_or_default()
-                        .to_string();
+                        .unwrap_or_default();
+                    let mode = payload
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("text");
+                    let newline = payload
+                        .get("newline")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let is_secret = payload
                         .get("secret")
                         .and_then(Value::as_bool)
@@ -416,23 +441,53 @@ impl ToolService for SerialService {
                         s.connection_id,
                         payload.get("leaseId").and_then(Value::as_str),
                     )?;
-                    if is_secret {
-                        if let Ok(mut r) = s.redactor.lock() {
-                            r.register_secret(text.trim_end_matches(&['\r', '\n'][..]));
+                    let newline_suffix = match newline {
+                        "crlf" => "\r\n",
+                        "lf" => "\n",
+                        "cr" => "\r",
+                        "none" | "" => "",
+                        other => other,
+                    };
+                    let bytes: Vec<u8> = if mode.eq_ignore_ascii_case("hex") {
+                        devkit_core::hexutil::parse_hex(raw_text)
+                            .map_err(|e| anyhow!("HEX 发送内容无效: {e}"))?
+                    } else {
+                        let mut full = raw_text.to_string();
+                        if !newline_suffix.is_empty() && !full.ends_with(newline_suffix) {
+                            full.push_str(newline_suffix);
                         }
-                    } else if let Ok(mut f) = s.log_file.lock() {
-                        let _ = writeln!(f, "{} [TX] {}", host_timestamp(), tx_audit_line(&text));
+                        if is_secret {
+                            if let Ok(mut r) = s.redactor.lock() {
+                                r.register_secret(raw_text.trim_end_matches(&['\r', '\n'][..]));
+                            }
+                        } else if let Ok(mut f) = s.log_file.lock() {
+                            let _ = writeln!(f, "{} [TX] {}", host_timestamp(), tx_audit_line(&full));
+                        }
+                        full.into_bytes()
+                    };
+                    if mode.eq_ignore_ascii_case("hex") {
+                        if let Ok(mut f) = s.log_file.lock() {
+                            let _ = writeln!(f, "{} [TX HEX] {}", host_timestamp(), raw_text.trim());
+                        }
                     }
-                    let bytes = text.as_bytes();
                     if let Ok(mut p) = s.port.lock() {
-                        p.write_all(bytes)?;
+                        p.write_all(&bytes)?;
                         p.flush()?;
                     }
-                    Ok(json!({ "ok": true, "bytes": bytes.len() }))
+                    let total_tx = s.tx_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
+                    let total_rx = s.rx_bytes.load(Ordering::Relaxed);
+                    self.sink.emit(ToolEvent {
+                        tool: "serial".into(),
+                        panel_id: panel_id.to_string(),
+                        event_type: "tx".into(),
+                        payload: json!({ "rxBytes": total_rx, "txBytes": total_tx }),
+                    });
+                    Ok(json!({ "ok": true, "bytes": bytes.len(), "txBytes": total_tx }))
                 }
                 "output:ack" => {
                     let seq = payload
                         .as_u64()
+                        .or_else(|| payload.get("sequence").and_then(Value::as_u64))
                         .or_else(|| payload.get("seq").and_then(Value::as_u64))
                         .unwrap_or(0);
                     let map = self.sessions.lock().await;
@@ -445,50 +500,113 @@ impl ToolService for SerialService {
                                     tool: "serial".into(),
                                     panel_id: panel_id.to_string(),
                                     event_type: "data".into(),
-                                    payload: json!({ "seq": frame.seq, "text": frame.text, "flow": stats }),
+                                    payload: json!({
+                                        "generation": format!("ser-{}", s.connection_id),
+                                        "sequence": frame.seq,
+                                        "seq": frame.seq,
+                                        "text": frame.text,
+                                        "flow": stats
+                                    }),
                                 });
                             }
                         }
                     }
                     Ok(json!({ "ok": true }))
                 }
-                "output:clear" => {
-                    let map = self.sessions.lock().await;
-                    if let Some(s) = map.get(panel_id) {
-                        if let Ok(mut w) = s.output_window.lock() {
-                            w.clear();
-                        }
-                        if let Ok(mut f) = s.log_file.lock() {
-                            let _ = writeln!(f, "{} [CLEAR]", host_timestamp());
+                "output:clear" | "output:reset" => {
+                    {
+                        let map = self.sessions.lock().await;
+                        if let Some(s) = map.get(panel_id) {
+                            if let Ok(mut w) = s.output_window.lock() {
+                                w.clear();
+                            }
+                            if let Ok(mut f) = s.log_file.lock() {
+                                let _ = writeln!(f, "{} [CLEAR]", host_timestamp());
+                            }
                         }
                     }
+                    self.sink.emit(ToolEvent {
+                        tool: "serial".into(),
+                        panel_id: panel_id.to_string(),
+                        event_type: "output:reset".into(),
+                        payload: Value::Null,
+                    });
                     Ok(json!({ "ok": true }))
                 }
                 "history:available" => {
+                    let truncated = payload
+                        .get("truncated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !truncated {
+                        return Ok(Value::Bool(false));
+                    }
                     let map = self.sessions.lock().await;
                     if let Some(s) = map.get(panel_id) {
                         if let Ok(idx) = IndexedLogFile::open(&s.log_path, "utf8") {
-                            return Ok(json!({
-                                "available": idx.total_lines() > 0,
-                                "totalLines": idx.total_lines(),
-                                "path": s.log_path.to_string_lossy()
-                            }));
+                            return Ok(Value::Bool(idx.total_lines() > 0));
                         }
                     }
-                    Ok(json!({ "available": false, "totalLines": 0 }))
+                    Ok(Value::Bool(false))
+                }
+                "history:query" => {
+                    let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+                    let selected = payload.get("selected").and_then(Value::as_bool).unwrap_or(false);
+                    let path = if selected {
+                        self.picked_history.lock().await.get(panel_id).cloned()
+                    } else {
+                        self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone())
+                    };
+                    query_history_page(path.as_deref(), offset, query)
+                }
+                "history:pick" => {
+                    if let Some(path) = pick_history_file(self.ui.as_ref()).await {
+                        let s = path.to_string_lossy().into_owned();
+                        self.picked_history.lock().await.insert(panel_id.to_string(), path);
+                        Ok(json!({ "ok": true, "path": s }))
+                    } else {
+                        Ok(json!({ "ok": false, "code": "CANCELLED" }))
+                    }
+                }
+                "history:save" => {
+                    let path = self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone());
+                    save_history_file(self.ui.as_ref(), path.as_deref()).await
                 }
                 "history:tail" => {
-                    let count = payload.get("count").and_then(Value::as_u64).unwrap_or(200) as usize;
+                    let count = payload
+                        .get("lines")
+                        .or_else(|| payload.get("count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(200) as usize;
                     let map = self.sessions.lock().await;
                     if let Some(s) = map.get(panel_id) {
                         if let Ok(idx) = IndexedLogFile::open(&s.log_path, "utf8") {
                             let total = idx.total_lines();
-                            let start = total.saturating_sub(count.min(2000));
-                            let lines = idx.read_slice(start, count.min(2000))?;
-                            return Ok(json!({ "lines": lines, "totalLines": total }));
+                            let before = payload
+                                .get("before")
+                                .and_then(Value::as_u64)
+                                .map(|n| (n as usize).min(total))
+                                .unwrap_or(total);
+                            let start = before.saturating_sub(count.min(2000));
+                            let slice_len = before.saturating_sub(start);
+                            let lines = idx.read_slice(start, slice_len)?;
+                            let rows: Vec<Value> = lines
+                                .iter()
+                                .enumerate()
+                                .map(|(i, item)| json!({ "offset": start + i, "text": item.text }))
+                                .collect();
+                            return Ok(json!({
+                                "rows": rows,
+                                "lines": lines,
+                                "before": start,
+                                "hasMore": start > 0,
+                                "size": total,
+                                "totalLines": total
+                            }));
                         }
                     }
-                    Ok(json!({ "lines": [], "totalLines": 0 }))
+                    Ok(json!({ "rows": [], "lines": [], "before": 0, "hasMore": false, "size": 0, "totalLines": 0 }))
                 }
                 "encoding:set" => {
                     let enc = payload
@@ -566,9 +684,61 @@ impl ToolService for SerialService {
                     }
                     Ok(json!({ "ok": true }))
                 }
+                "log:mem-save" => {
+                    let src_path = {
+                        let map = self.sessions.lock().await;
+                        map.get(panel_id).map(|s| s.log_path.clone())
+                    };
+                    let Some(src) = src_path else {
+                        return Ok(json!({ "ok": false, "error": "当前无活动串口日志" }));
+                    };
+                    if let Some(dir) = self.ui.pick_directory("选择导出串口日志目录").await {
+                        let fname = src
+                            .file_name()
+                            .map(|n| format!("export-{}", n.to_string_lossy()))
+                            .unwrap_or_else(|| "export-serial.log".into());
+                        let dst = PathBuf::from(&dir).join(fname);
+                        fs::copy(&src, &dst)?;
+                        Ok(json!({ "ok": true, "path": dst.to_string_lossy() }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
                 "view:visible" | "log:note" => Ok(json!({ "ok": true })),
-                "signals" => Ok(json!({ "cts": false, "dsr": false, "dcd": false, "ri": false })),
-                "dtr" | "rts" => Ok(json!({ "ok": true })),
+                "signals" => {
+                    let map = self.sessions.lock().await;
+                    if let Some(s) = map.get(panel_id) {
+                        if let Ok(mut p) = s.port.lock() {
+                            return Ok(json!({
+                                "cts": p.read_clear_to_send().unwrap_or(false),
+                                "dsr": p.read_data_set_ready().unwrap_or(false),
+                                "dcd": p.read_carrier_detect().unwrap_or(false),
+                                "ri": p.read_ring_indicator().unwrap_or(false)
+                            }));
+                        }
+                    }
+                    Ok(json!({ "cts": false, "dsr": false, "dcd": false, "ri": false }))
+                }
+                "dtr" => {
+                    let on = payload.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    let map = self.sessions.lock().await;
+                    if let Some(s) = map.get(panel_id) {
+                        if let Ok(mut p) = s.port.lock() {
+                            p.write_data_terminal_ready(on)?;
+                        }
+                    }
+                    Ok(json!({ "ok": true, "on": on }))
+                }
+                "rts" => {
+                    let on = payload.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    let map = self.sessions.lock().await;
+                    if let Some(s) = map.get(panel_id) {
+                        if let Ok(mut p) = s.port.lock() {
+                            p.write_request_to_send(on)?;
+                        }
+                    }
+                    Ok(json!({ "ok": true, "on": on }))
+                }
                 _ => Err(anyhow!("serial 服务未知操作: {action}")),
             }
         })

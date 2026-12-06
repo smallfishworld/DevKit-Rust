@@ -98,29 +98,78 @@ impl SftpService {
         }
     }
 
+    fn format_permissions(mode: u32) -> String {
+        if mode == 0 {
+            return "---------".into();
+        }
+        let bits = mode & 0o777;
+        let tri = |shift: u32| -> String {
+            format!(
+                "{}{}{}",
+                if bits & (4 << shift) != 0 { 'r' } else { '-' },
+                if bits & (2 << shift) != 0 { 'w' } else { '-' },
+                if bits & (1 << shift) != 0 { 'x' } else { '-' },
+            )
+        };
+        format!("{}{}{}", tri(6), tri(3), tri(0))
+    }
+
+    fn posix_join(base: &str, name: &str) -> String {
+        let clean = name.trim_start_matches('/');
+        if base.is_empty() || base == "/" {
+            format!("/{clean}")
+        } else {
+            format!("{}/{clean}", base.trim_end_matches('/'))
+        }
+    }
+
     fn list_local(dir: &str) -> Result<Value> {
+        let resolved = if dir.trim().is_empty() {
+            dirs::home_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".into())
+        } else {
+            dir.to_string()
+        };
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
+        for entry in std::fs::read_dir(&resolved)? {
+            let Ok(entry) = entry else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            let is_symlink = std::fs::symlink_metadata(entry.path())
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
             entries.push(json!({
                 "name": entry.file_name().to_string_lossy(),
                 "path": entry.path().to_string_lossy(),
                 "isDir": meta.is_dir(),
-                "size": meta.len()
+                "isSymlink": is_symlink,
+                "size": meta.len(),
+                "mtimeMs": mtime,
+                "mtime": mtime,
+                "mode": 0,
+                "permissions": "---------"
             }));
         }
-        Ok(json!({ "ok": true, "dir": dir, "entries": entries }))
+        Ok(json!({ "ok": true, "dir": resolved, "entries": entries }))
     }
 
     async fn connect(&self, panel_id: &str, payload: Value) -> Result<Value> {
         self.sessions.lock().await.remove(panel_id);
-        let host = payload
+        let params = payload.get("params").unwrap_or(&payload);
+        let host = params
             .get("host")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("缺少 SFTP 主机地址"))?;
-        let port = payload.get("port").and_then(Value::as_u64).unwrap_or(22) as u16;
-        let username = payload
+        let port = params.get("port").and_then(Value::as_u64).unwrap_or(22) as u16;
+        let username = params
             .get("username")
             .and_then(Value::as_str)
             .unwrap_or("root");
@@ -128,12 +177,25 @@ impl SftpService {
         let config = Arc::new(client::Config::default());
         let mut handle = client::connect(config, (host, port), SftpClientHandler).await?;
 
-        let auth_ok = if let Some(key_path) = payload
-            .get("privateKeyPath")
+        let auth_type = params
+            .get("authType")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            let pass = payload
+            .unwrap_or("password");
+        let use_key = auth_type == "privateKey"
+            || (auth_type.is_empty()
+                && params
+                    .get("privateKeyPath")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()));
+
+        let auth_ok = if use_key {
+            let key_path = params
+                .get("privateKeyPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("请选择私钥文件"))?;
+            let pass = params
                 .get("passphrase")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
@@ -147,7 +209,7 @@ impl SftpService {
                 .await?
                 .success()
         } else {
-            let password = payload
+            let password = params
                 .get("password")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
@@ -169,7 +231,7 @@ impl SftpService {
             .lock()
             .await
             .insert(panel_id.to_string(), ActiveSftp { sftp });
-        Ok(json!({ "ok": true, "cwd": cwd }))
+        Ok(json!({ "ok": true, "homeDir": cwd, "cwd": cwd }))
     }
 }
 
@@ -183,11 +245,16 @@ impl ToolService for SftpService {
         Box::pin(async move {
             match action {
                 "presets" => {
-                    let ssh = self
+                    let mut ssh = self
                         .store
-                        .get_section("ssh", json!({ "presets": [] }))
+                        .get_section("ssh", json!({ "sessions": [], "last": {} }))
                         .await;
-                    Ok(ssh.get("presets").cloned().unwrap_or_else(|| json!([])))
+                    if let Some(obj) = ssh.as_object_mut() {
+                        if !obj.contains_key("sessions") {
+                            obj.insert("sessions".into(), json!([]));
+                        }
+                    }
+                    Ok(ssh)
                 }
                 "local:home" => {
                     let dir = dirs::home_dir()
@@ -235,7 +302,10 @@ impl ToolService for SftpService {
                     }
                     Ok(json!({ "ok": true }))
                 }
-                "connect" => self.connect(panel_id, payload).await,
+                "connect" => match self.connect(panel_id, payload).await {
+                    Ok(v) => Ok(v),
+                    Err(e) => Ok(json!({ "ok": false, "error": e.to_string() })),
+                },
                 "disconnect" => {
                     self.sessions.lock().await.remove(panel_id);
                     Ok(json!({ "ok": true }))
@@ -246,13 +316,25 @@ impl ToolService for SftpService {
                     let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
                     let rd = active.sftp.read_dir(dir).await?;
                     let entries: Vec<Value> = rd
-                        .map(|e| {
+                        .filter_map(|e| {
+                            let name = e.file_name();
+                            if name == "." || name == ".." {
+                                return None;
+                            }
                             let meta = e.metadata();
-                            json!({
-                                "name": e.file_name(),
+                            let mode = meta.permissions.unwrap_or(0);
+                            let mtime_ms = meta.mtime.map(|s| u64::from(s) * 1000).unwrap_or(0);
+                            let full_path = Self::posix_join(dir, &name);
+                            Some(json!({
+                                "name": name,
+                                "path": full_path,
                                 "isDir": meta.is_dir(),
-                                "size": meta.size.unwrap_or(0)
-                            })
+                                "isSymlink": meta.is_symlink(),
+                                "size": meta.size.unwrap_or(0),
+                                "mtimeMs": mtime_ms,
+                                "mode": mode,
+                                "permissions": Self::format_permissions(mode)
+                            }))
                         })
                         .collect();
                     Ok(json!({ "ok": true, "dir": dir, "entries": entries }))
@@ -265,7 +347,7 @@ impl ToolService for SftpService {
                     }
                     let map = self.sessions.lock().await;
                     let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
-                    let target = format!("{}/{}", dir.trim_end_matches('/'), name.trim());
+                    let target = Self::posix_join(dir, name.trim());
                     active.sftp.create_dir(&target).await?;
                     Ok(json!({ "ok": true }))
                 }
@@ -279,10 +361,26 @@ impl ToolService for SftpService {
                         return Err(anyhow!("非法的新名称: {new_name}"));
                     }
                     let parent = old_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                    let target = format!("{parent}/{}", new_name.trim());
+                    let target = Self::posix_join(parent, new_name.trim());
                     let map = self.sessions.lock().await;
                     let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
                     active.sftp.rename(old_path, &target).await?;
+                    Ok(json!({ "ok": true }))
+                }
+                "remote:chmod" => {
+                    let target = payload
+                        .get("targetPath")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少远端目标路径"))?;
+                    let mode = payload
+                        .get("mode")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| anyhow!("缺少权限值"))? as u32;
+                    let map = self.sessions.lock().await;
+                    let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
+                    let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+                    attrs.permissions = Some(mode);
+                    active.sftp.set_metadata(target, attrs).await?;
                     Ok(json!({ "ok": true }))
                 }
                 "remote:delete" => {
@@ -303,24 +401,40 @@ impl ToolService for SftpService {
                     }
                     Ok(json!({ "ok": true }))
                 }
-                "upload" => {
+                "upload" | "transfer:upload" => {
                     let local_path = payload
                         .get("localPath")
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow!("缺少本地上传路径"))?;
-                    let remote_path = payload
-                        .get("remotePath")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| anyhow!("缺少远端目标路径"))?;
+                    let fname = Path::new(local_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "upload.bin".into());
+                    let remote_path = if let Some(rp) =
+                        payload.get("remotePath").and_then(Value::as_str)
+                    {
+                        rp.to_string()
+                    } else if let Some(rdir) = payload.get("remoteDir").and_then(Value::as_str) {
+                        Self::posix_join(rdir, &fname)
+                    } else {
+                        return Err(anyhow!("缺少远端目标路径"));
+                    };
                     let mut cycles = SymlinkCycleGuard::default();
                     if !cycles.enter(Path::new(local_path))? {
                         return Err(anyhow!("检测到符号链接环，终止上传"));
                     }
                     let mut src = tokio::fs::File::open(local_path).await?;
                     let total = src.metadata().await?.len();
+                    let tx_id = format!(
+                        "up-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    );
                     let map = self.sessions.lock().await;
                     let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
-                    let mut dst = active.sftp.create(remote_path).await?;
+                    let mut dst = active.sftp.create(&remote_path).await?;
                     let mut buf = [0u8; 32 * 1024];
                     let mut sent = 0u64;
                     loop {
@@ -334,28 +448,70 @@ impl ToolService for SftpService {
                             tool: "sftp".into(),
                             panel_id: panel_id.to_string(),
                             event_type: "progress".into(),
-                            payload: json!({ "direction": "upload", "transferred": sent, "total": total }),
+                            payload: json!({
+                                "id": tx_id,
+                                "direction": "upload",
+                                "name": fname,
+                                "localPath": local_path,
+                                "remotePath": remote_path,
+                                "totalBytes": total,
+                                "transferredBytes": sent,
+                                "status": "running"
+                            }),
                         });
                     }
                     dst.flush().await?;
+                    self.sink.emit(ToolEvent {
+                        tool: "sftp".into(),
+                        panel_id: panel_id.to_string(),
+                        event_type: "progress".into(),
+                        payload: json!({
+                            "id": tx_id,
+                            "direction": "upload",
+                            "name": fname,
+                            "localPath": local_path,
+                            "remotePath": remote_path,
+                            "totalBytes": total,
+                            "transferredBytes": sent,
+                            "status": "done"
+                        }),
+                    });
                     Ok(json!({ "ok": true, "bytes": sent }))
                 }
-                "download" => {
+                "download" | "transfer:download" => {
                     let remote_path = payload
                         .get("remotePath")
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow!("缺少远端下载路径"))?;
-                    let local_path = payload
-                        .get("localPath")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| anyhow!("缺少本地保存路径"))?;
-                    let mut guard = PartialFileGuard::new(PathBuf::from(local_path));
+                    let fname = remote_path
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("download.bin")
+                        .to_string();
+                    let local_path = if let Some(lp) =
+                        payload.get("localPath").and_then(Value::as_str)
+                    {
+                        PathBuf::from(lp)
+                    } else if let Some(ldir) = payload.get("localDir").and_then(Value::as_str) {
+                        PathBuf::from(ldir).join(&fname)
+                    } else {
+                        return Err(anyhow!("缺少本地保存路径"));
+                    };
+                    let mut guard = PartialFileGuard::new(local_path.clone());
                     let map = self.sessions.lock().await;
                     let active = map.get(panel_id).ok_or_else(|| anyhow!("SFTP 未连接"))?;
                     let meta = active.sftp.metadata(remote_path).await?;
                     let total = meta.size.unwrap_or(0);
+                    let tx_id = format!(
+                        "dn-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    );
                     let mut src = active.sftp.open(remote_path).await?;
-                    let mut dst = tokio::fs::File::create(local_path).await?;
+                    let mut dst = tokio::fs::File::create(&local_path).await?;
                     let mut buf = [0u8; 32 * 1024];
                     let mut recvd = 0u64;
                     loop {
@@ -369,11 +525,35 @@ impl ToolService for SftpService {
                             tool: "sftp".into(),
                             panel_id: panel_id.to_string(),
                             event_type: "progress".into(),
-                            payload: json!({ "direction": "download", "transferred": recvd, "total": total }),
+                            payload: json!({
+                                "id": tx_id,
+                                "direction": "download",
+                                "name": fname,
+                                "localPath": local_path.to_string_lossy(),
+                                "remotePath": remote_path,
+                                "totalBytes": total,
+                                "transferredBytes": recvd,
+                                "status": "running"
+                            }),
                         });
                     }
                     dst.flush().await?;
                     guard.commit();
+                    self.sink.emit(ToolEvent {
+                        tool: "sftp".into(),
+                        panel_id: panel_id.to_string(),
+                        event_type: "progress".into(),
+                        payload: json!({
+                            "id": tx_id,
+                            "direction": "download",
+                            "name": fname,
+                            "localPath": local_path.to_string_lossy(),
+                            "remotePath": remote_path,
+                            "totalBytes": total,
+                            "transferredBytes": recvd,
+                            "status": "done"
+                        }),
+                    });
                     Ok(json!({ "ok": true, "bytes": recvd }))
                 }
                 "pickKey" => {
@@ -389,7 +569,7 @@ impl ToolService for SftpService {
                 }
                 "local:pickDir" => {
                     if let Some(dir) = self.ui.pick_directory("选择本地目录").await {
-                        Ok(json!({ "ok": true, "dir": dir }))
+                        Ok(json!({ "ok": true, "path": dir, "dir": dir }))
                     } else {
                         Ok(json!({ "ok": false, "canceled": true }))
                     }
