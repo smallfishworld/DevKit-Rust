@@ -169,8 +169,14 @@ impl SerialService {
             .to_string();
         let baud_rate = payload
             .get("baudRate")
-            .and_then(Value::as_u64)
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
             .unwrap_or(115200) as u32;
+        if baud_rate == 0 || baud_rate > 12_000_000 {
+            return Err(anyhow!("波特率无效: {baud_rate}"));
+        }
         let data_bits = match payload.get("dataBits").and_then(Value::as_u64).unwrap_or(8) {
             5 => DataBits::Five,
             6 => DataBits::Six,
@@ -199,13 +205,26 @@ impl SerialService {
                 .to_string(),
         ));
 
-        let port = serialport::new(&path, baud_rate)
-            .data_bits(data_bits)
-            .parity(parity)
-            .stop_bits(stop_bits)
-            .flow_control(flow)
-            .timeout(Duration::from_millis(50))
-            .open()?;
+        let open_with_params = || {
+            serialport::new(&path, baud_rate)
+                .data_bits(data_bits)
+                .parity(parity)
+                .stop_bits(stop_bits)
+                .flow_control(flow)
+                .timeout(Duration::from_millis(50))
+                .open()
+        };
+
+        // CH340 驱动去毛刺适配：同波特率关闭后立刻重开可能触发 Windows SetCommState 错误 31。
+        // 先用不同波特率开关一次复位驱动内部状态，再按目标参数重试。
+        let port = match open_with_params() {
+            Ok(p) => p,
+            Err(first_err) if is_ch340_glitch_error(&first_err) => {
+                probe_reset_ch340(path.clone(), baud_rate).await;
+                open_with_params()?
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         let mut reader = port.try_clone()?;
         let port = Arc::new(StdMutex::new(port));
@@ -752,9 +771,61 @@ impl ToolService for SerialService {
     }
 }
 
+fn is_ch340_glitch_error(err: &serialport::Error) -> bool {
+    let lower = err.description.to_lowercase();
+    lower.contains("setcommstate")
+        || lower.contains("os error 31")
+        || lower.contains("error 31")
+        || lower.contains("错误 31")
+        || lower.contains("not functioning")
+        || lower.contains("没有发挥作用")
+}
+
+/// CH340 驱动复位探测：用一个与目标不同的波特率打开后立即关闭（尽力而为，2 秒兜底）
+async fn probe_reset_ch340(path: String, target_baud: u32) {
+    let probe_baud = if target_baud == 9600 { 19200 } else { 9600 };
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            if let Ok(port) = serialport::new(&path, probe_baud)
+                .timeout(Duration::from_millis(200))
+                .open()
+            {
+                drop(port);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }),
+    )
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_ch340_setcommstate_and_os_error_31_glitches() {
+        let e1 = serialport::Error::new(
+            serialport::ErrorKind::Io(std::io::ErrorKind::Other),
+            "SetCommState failed: error 31",
+        );
+        let e2 = serialport::Error::new(
+            serialport::ErrorKind::Io(std::io::ErrorKind::Other),
+            "A device attached to the system is not functioning. (os error 31)",
+        );
+        let e3 = serialport::Error::new(
+            serialport::ErrorKind::Io(std::io::ErrorKind::Other),
+            "连到系统上的设备没有发挥作用。",
+        );
+        let e4 = serialport::Error::new(
+            serialport::ErrorKind::NoDevice,
+            "COM9 not found",
+        );
+        assert!(is_ch340_glitch_error(&e1));
+        assert!(is_ch340_glitch_error(&e2));
+        assert!(is_ch340_glitch_error(&e3));
+        assert!(!is_ch340_glitch_error(&e4));
+    }
 
     #[test]
     fn cleans_expired_auto_logs_and_preserves_active_and_manual_exports() {
