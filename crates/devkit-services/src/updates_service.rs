@@ -469,7 +469,6 @@ impl AppUpdatesService {
 
         // 按 Windows 分发形态分别执行安全升级（全部已完成 SHA-256 校验）：
         // - Installer: 拉起官方 NSIS 安装包原位覆盖升级并维护开始菜单/注册表，主程序退出让出文件锁
-        // - Zip: 从 ZIP 提取新 DevKit.exe 原位重命名替换，100% 保留目录内所有用户文件
         // - Portable: 单文件原位重命名替换（当前 exe -> *.old，新版 -> 当前 exe，失败自动回滚）
         match self.format {
             DistributionKind::Installer => {
@@ -481,25 +480,6 @@ impl AppUpdatesService {
                     std::process::exit(0);
                 });
                 Ok(json!({ "ok": true, "handoff": "installer-setup" }))
-            }
-            DistributionKind::Zip => {
-                let exe_for_swap = current_exe.clone();
-                let dl_for_swap = downloaded.clone();
-                tokio::task::spawn_blocking(move || {
-                    devkit_updater::swapper::replace_from_zip_archive(&exe_for_swap, &dl_for_swap)
-                })
-                .await
-                .map_err(|e| anyhow!("解压版更新替换任务异常: {e}"))??;
-
-                let _ = tokio::fs::remove_file(&downloaded).await;
-                std::process::Command::new(&current_exe)
-                    .env("DEVKIT_UPDATE_HANDOFF", "1")
-                    .spawn()?;
-                tokio::spawn(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    std::process::exit(0);
-                });
-                Ok(json!({ "ok": true, "handoff": "zip-in-place" }))
             }
             DistributionKind::Portable => {
                 let exe_for_swap = current_exe.clone();

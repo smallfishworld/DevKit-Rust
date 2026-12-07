@@ -200,78 +200,6 @@ pub fn replace_single_executable_in_place(
     Ok(old_path)
 }
 
-/// 解压版（ZIP）原位自更新：
-/// 从已校验 SHA-256 的 `DevKit-win-x64.zip` 中提取主可执行文件，直接复用单文件原位重命名替换 `current_exe`。
-/// 全程不删除、不覆写目录里的任何用户文件或子文件夹，彻底避免老版“覆盖目录误删用户资料”的问题。
-pub fn replace_from_zip_archive(current_exe: &Path, zip_path: &Path) -> Result<PathBuf> {
-    let file = fs::File::open(zip_path)
-        .map_err(|e| anyhow!("无法打开 ZIP 更新包 {}: {e}", zip_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| anyhow!("解析 ZIP 更新包失败: {e}"))?;
-
-    let target_name = current_exe
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_else(|| "devkit.exe".into());
-
-    // 优先找同名 exe，其次找 DevKit.exe / devkit.exe，最后兜底任意顶层/一级 .exe（跳过路径穿越）
-    let mut best_index: Option<(u8, usize)> = None;
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i)?;
-        if entry.is_dir() {
-            continue;
-        }
-        let Some(enclosed) = entry.enclosed_name() else {
-            continue;
-        };
-        let Some(fname) = enclosed.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let lower = fname.to_ascii_lowercase();
-        let rank = if lower == target_name {
-            Some(0)
-        } else if lower == "devkit.exe" || lower == "devkit-portable.exe" {
-            Some(1)
-        } else if lower.ends_with(".exe") {
-            Some(2)
-        } else {
-            None
-        };
-        if let Some(r) = rank {
-            if best_index.map(|(cur, _)| r < cur).unwrap_or(true) {
-                best_index = Some((r, i));
-            }
-        }
-    }
-
-    let (_, idx) = best_index
-        .ok_or_else(|| anyhow!("ZIP 更新包中未找到 DevKit 可执行文件"))?;
-
-    let exe_name = current_exe
-        .file_name()
-        .ok_or_else(|| anyhow!("无法确定当前可执行文件名"))?
-        .to_string_lossy();
-    let extracted_tmp = current_exe.with_file_name(format!("{exe_name}.zip-extract.tmp"));
-    let _ = fs::remove_file(&extracted_tmp);
-
-    {
-        let mut entry = archive.by_index(idx)?;
-        let mut out = fs::File::create(&extracted_tmp)?;
-        std::io::copy(&mut entry, &mut out)?;
-        out.sync_all()?;
-    }
-
-    let swap_res = replace_single_executable_in_place(current_exe, &extracted_tmp);
-    let _ = fs::remove_file(&extracted_tmp);
-    let old_path = swap_res?;
-
-    // 确保解压版目录标记保留
-    if let Some(app_dir) = current_exe.parent() {
-        let _ = fs::write(app_dir.join(".devkit-distribution"), "zip\n");
-    }
-    Ok(old_path)
-}
-
 /// 启动时清理上次原位自更新遗留的 `*.old` / `*.new` 文件（Windows 句柄释放短暂重试）
 pub fn cleanup_stale_old_executable(current_exe: &Path) {
     let Some(exe_name) = current_exe.file_name().map(|n| n.to_string_lossy()) else {
@@ -279,9 +207,7 @@ pub fn cleanup_stale_old_executable(current_exe: &Path) {
     };
     let old_path = current_exe.with_file_name(format!("{exe_name}.old"));
     let new_path = current_exe.with_file_name(format!("{exe_name}.new"));
-    let tmp_path = current_exe.with_file_name(format!("{exe_name}.zip-extract.tmp"));
     let _ = fs::remove_file(&new_path);
-    let _ = fs::remove_file(&tmp_path);
     if !old_path.exists() {
         return;
     }
@@ -377,49 +303,6 @@ mod tests {
         cleanup_stale_old_executable(&current);
         assert!(!old_path.exists());
         assert_eq!(fs::read(&current).unwrap(), b"v2-binary");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn zip_update_replaces_exe_and_preserves_all_user_files() {
-        use std::io::Write;
-
-        let root = temp_case_dir("zip_in_place");
-        let app_dir = root.join("DevKit-win-x64");
-        fs::create_dir_all(app_dir.join("my-scripts")).unwrap();
-
-        let current = app_dir.join("DevKit.exe");
-        fs::write(&current, b"old-zip-exe").unwrap();
-        fs::write(app_dir.join(".devkit-distribution"), "zip\n").unwrap();
-        fs::write(app_dir.join("my-scripts/flash.bat"), b"keep-my-script").unwrap();
-
-        let zip_path = root.join("DevKit-win-x64.zip");
-        {
-            let f = fs::File::create(&zip_path).unwrap();
-            let mut zw = zip::ZipWriter::new(f);
-            let opts = zip::write::SimpleFileOptions::default();
-            zw.start_file("DevKit.exe", opts).unwrap();
-            zw.write_all(b"new-zip-exe").unwrap();
-            zw.start_file(".devkit-distribution", opts).unwrap();
-            zw.write_all(b"zip\n").unwrap();
-            zw.finish().unwrap();
-        }
-
-        let old_path = replace_from_zip_archive(&current, &zip_path).unwrap();
-        assert_eq!(fs::read(&current).unwrap(), b"new-zip-exe");
-        assert_eq!(fs::read(&old_path).unwrap(), b"old-zip-exe");
-        assert_eq!(
-            fs::read(app_dir.join("my-scripts/flash.bat")).unwrap(),
-            b"keep-my-script"
-        );
-        assert_eq!(
-            fs::read_to_string(app_dir.join(".devkit-distribution")).unwrap(),
-            "zip\n"
-        );
-
-        cleanup_stale_old_executable(&current);
-        assert!(!old_path.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

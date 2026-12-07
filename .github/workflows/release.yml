@@ -65,7 +65,7 @@ jobs:
           mkdir -p dist-artifacts
           tar -czf "dist-artifacts/DevKit-${{ matrix.artifact_suffix }}.tar.gz" -C target/release devkit
           shasum -a 256 "dist-artifacts/DevKit-${{ matrix.artifact_suffix }}.tar.gz" > "dist-artifacts/DevKit-${{ matrix.artifact_suffix }}.tar.gz.sha256"
-      - name: Package portable, ZIP, NSIS installer & SHA-256 sidecars (Windows)
+      - name: Package portable, NSIS installer & SHA-256 sidecars (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -76,16 +76,7 @@ jobs:
           $portable = "dist-artifacts/DevKit-portable.exe"
           Copy-Item target/release/devkit.exe $portable
 
-          # 2. 解压免安装版（含 .devkit-distribution 标记，自动识别并支持原位自更新且保留用户文件）
-          $zipStage = "dist-artifacts/zip-stage"
-          New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
-          Copy-Item target/release/devkit.exe "$zipStage/DevKit.exe"
-          [System.IO.File]::WriteAllText("$zipStage/.devkit-distribution", "zip`n", $utf8NoBom)
-          $zipPkg = "dist-artifacts/DevKit-win-x64.zip"
-          Compress-Archive -Path "$zipStage/DevKit.exe", "$zipStage/.devkit-distribution" -DestinationPath $zipPkg -Force
-          Remove-Item -Recurse -Force $zipStage
-
-          # 3. 安装版（NSIS，带开始菜单/卸载程序/注册表，自动识别并支持应用内升级）
+          # 2. 安装版（NSIS，带开始菜单/卸载程序/注册表，自动识别并支持应用内升级）
           $nsisSetup = Get-ChildItem -Path target/release/bundle/nsis, crates/src-tauri/target/release/bundle/nsis -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $nsisSetup) {
             throw "NSIS installer was not generated under target/release/bundle/nsis"
@@ -93,8 +84,8 @@ jobs:
           $setupPkg = "dist-artifacts/DevKit-setup-win-x64.exe"
           Copy-Item $nsisSetup.FullName $setupPkg
 
-          # 为全部三类 Windows 分发包生成 UTF-8 无 BOM 的 .sha256 边车校验文件
-          foreach ($file in @($portable, $zipPkg, $setupPkg)) {
+          # 为两类 Windows 分发包生成 UTF-8 无 BOM 的 .sha256 边车校验文件
+          foreach ($file in @($portable, $setupPkg)) {
             $name = Split-Path -Leaf $file
             $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
             [System.IO.File]::WriteAllText("$file.sha256", "$hash  $name", $utf8NoBom)
