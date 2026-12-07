@@ -1097,6 +1097,7 @@ dependencies = [
  "arboard",
  "devkit-plugins",
  "devkit-services",
+ "devkit-updater",
  "rfd",
  "serde",
  "serde_json",

@@ -360,16 +360,6 @@ impl AppUpdatesService {
             .ok_or_else(|| anyhow!("无法确定当前程序文件名"))?
             .to_string_lossy()
             .into_owned();
-        let helper_name = if cfg!(target_os = "windows") {
-            "devkit-updater.exe"
-        } else {
-            "devkit-updater"
-        };
-        let helper_exe = app_dir.join(helper_name);
-        if !helper_exe.exists() {
-            return Err(anyhow!("未找到更新助手: {}", helper_exe.display()));
-        }
-
         let mut preparing = self.state.lock().await.clone();
         preparing.phase = "preparing".into();
         preparing.message = None;
@@ -382,6 +372,11 @@ impl AppUpdatesService {
         tokio::fs::create_dir_all(&staging_dir).await?;
         tokio::fs::create_dir_all(&backup_dir).await?;
 
+        // 单文件自更新（类似 Magpie）：复制当前主程序到临时目录以 --devkit-apply-update 模式拉起，
+        // 无需随包附带额外的 devkit-updater.exe。
+        let helper_exe = handoff_root.join(format!("self-updater-{exe_name}"));
+        tokio::fs::copy(&current_exe, &helper_exe).await?;
+
         tokio::fs::copy(&downloaded, staging_dir.join(&exe_name)).await?;
         let manifest_json = serde_json::to_string(&vec![exe_name.clone()])?;
         let old_manifest = handoff_root.join("old-manifest.json");
@@ -392,7 +387,7 @@ impl AppUpdatesService {
         if std::env::var("DEVKIT_UPDATE_DRY_RUN").ok().as_deref() == Some("1") {
             return Ok(json!({
                 "ok": true,
-                "handoff": "portable-helper",
+                "handoff": "portable-self-updater",
                 "dryRun": true,
                 "helper": helper_exe.to_string_lossy(),
                 "stagingDir": staging_dir.to_string_lossy()
@@ -400,6 +395,7 @@ impl AppUpdatesService {
         }
 
         std::process::Command::new(&helper_exe)
+            .arg("--devkit-apply-update")
             .arg("--app-dir")
             .arg(&app_dir)
             .arg("--staging-dir")
@@ -421,7 +417,7 @@ impl AppUpdatesService {
             std::process::exit(0);
         });
 
-        Ok(json!({ "ok": true, "handoff": "portable-helper" }))
+        Ok(json!({ "ok": true, "handoff": "portable-self-updater" }))
     }
 }
 
