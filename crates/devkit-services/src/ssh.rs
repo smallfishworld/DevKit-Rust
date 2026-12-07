@@ -13,8 +13,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+const SSH_COALESCE_WINDOW: Duration = Duration::from_millis(16);
+const SSH_COALESCE_MAX_BYTES: usize = 32 * 1024;
 
 struct ClientHandler;
 
@@ -230,8 +235,57 @@ impl SshService {
 
         let task = tokio::spawn(async move {
             let mut seq: u64 = 0;
+            let mut pending: Vec<u8> = Vec::with_capacity(SSH_COALESCE_MAX_BYTES);
+            let mut last_emit = Instant::now() - SSH_COALESCE_WINDOW;
+            let flush_sleep = tokio::time::sleep(SSH_COALESCE_WINDOW);
+            tokio::pin!(flush_sleep);
+            let mut flush_armed = false;
+
+            let flush_pending = |pending: &mut Vec<u8>,
+                                 seq: &mut u64,
+                                 last_emit: &mut Instant,
+                                 flush_armed: &mut bool| {
+                if pending.is_empty() {
+                    *flush_armed = false;
+                    return;
+                }
+                *seq += 1;
+                let bytes_len = pending.len();
+                let total_rx = rx_for_task.fetch_add(bytes_len as u64, Ordering::Relaxed)
+                    + bytes_len as u64;
+                let total_tx = tx_for_task.load(Ordering::Relaxed);
+                let text = String::from_utf8_lossy(pending).into_owned();
+                pending.clear();
+                sink.emit(ToolEvent {
+                    tool: "ssh".into(),
+                    panel_id: pid.clone(),
+                    event_type: "data".into(),
+                    payload: json!({
+                        "generation": gen_id,
+                        "sequence": *seq,
+                        "text": text,
+                        "bytes": bytes_len,
+                        "rxBytes": total_rx,
+                        "txBytes": total_tx
+                    }),
+                });
+                let clean = clean_log_body(&text);
+                if !clean.is_empty() {
+                    if let Ok(mut f) = log_for_task.lock() {
+                        for line in clean.lines() {
+                            if !line.trim().is_empty() {
+                                append_log_line(&mut f, line);
+                            }
+                        }
+                    }
+                }
+                *last_emit = Instant::now();
+                *flush_armed = false;
+            };
+
             loop {
                 tokio::select! {
+                    biased;
                     Some(cmd) = rx.recv() => {
                         match cmd {
                             SshCommand::Write(bytes) => {
@@ -255,63 +309,29 @@ impl SshService {
                                 let _ = channel.window_change(cols.max(10), rows.max(4), 0, 0).await;
                             }
                             SshCommand::Close => {
+                                flush_pending(&mut pending, &mut seq, &mut last_emit, &mut flush_armed);
                                 let _ = channel.eof().await;
                                 let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                                 break;
                             }
                         }
                     }
+                    _ = &mut flush_sleep, if flush_armed => {
+                        flush_pending(&mut pending, &mut seq, &mut last_emit, &mut flush_armed);
+                    }
                     msg = channel.wait() => {
                         match msg {
-                            Some(ChannelMsg::Data { data }) => {
-                                seq += 1;
-                                let total_rx = rx_for_task.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
-                                let total_tx = tx_for_task.load(Ordering::Relaxed);
-                                let text = String::from_utf8_lossy(&data).into_owned();
-                                let clean = clean_log_body(&text);
-                                if !clean.is_empty() {
-                                    if let Ok(mut f) = log_for_task.lock() {
-                                        for line in clean.lines() {
-                                            if !line.trim().is_empty() {
-                                                append_log_line(&mut f, line);
-                                            }
-                                        }
-                                    }
+                            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                pending.extend_from_slice(&data);
+                                if pending.len() >= SSH_COALESCE_MAX_BYTES || last_emit.elapsed() >= SSH_COALESCE_WINDOW {
+                                    flush_pending(&mut pending, &mut seq, &mut last_emit, &mut flush_armed);
+                                } else if !flush_armed {
+                                    flush_sleep.as_mut().reset(last_emit + SSH_COALESCE_WINDOW);
+                                    flush_armed = true;
                                 }
-                                sink.emit(ToolEvent {
-                                    tool: "ssh".into(),
-                                    panel_id: pid.clone(),
-                                    event_type: "data".into(),
-                                    payload: json!({
-                                        "generation": gen_id,
-                                        "sequence": seq,
-                                        "text": text,
-                                        "bytes": data.len(),
-                                        "rxBytes": total_rx,
-                                        "txBytes": total_tx
-                                    }),
-                                });
-                            }
-                            Some(ChannelMsg::ExtendedData { data, .. }) => {
-                                seq += 1;
-                                let total_rx = rx_for_task.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
-                                let total_tx = tx_for_task.load(Ordering::Relaxed);
-                                let text = String::from_utf8_lossy(&data).into_owned();
-                                sink.emit(ToolEvent {
-                                    tool: "ssh".into(),
-                                    panel_id: pid.clone(),
-                                    event_type: "data".into(),
-                                    payload: json!({
-                                        "generation": gen_id,
-                                        "sequence": seq,
-                                        "text": text,
-                                        "bytes": data.len(),
-                                        "rxBytes": total_rx,
-                                        "txBytes": total_tx
-                                    }),
-                                });
                             }
                             Some(ChannelMsg::Eof) | None => {
+                                flush_pending(&mut pending, &mut seq, &mut last_emit, &mut flush_armed);
                                 sink.emit(ToolEvent {
                                     tool: "ssh".into(),
                                     panel_id: pid.clone(),

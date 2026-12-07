@@ -42,6 +42,7 @@ const font = ref(DEFAULT_LOCAL_TERMINAL_CONFIG.font)
 const fontSize = ref(DEFAULT_LOCAL_TERMINAL_CONFIG.fontSize)
 const running = ref(false)
 const starting = ref(false)
+let pendingStartupInput: string[] = []
 watch([running, starting], ([connected, pending]) => {
   tabStore.setConnection(props.panelId, connected ? 'connected' : pending ? 'connecting' : 'disconnected')
 }, { immediate: true })
@@ -124,6 +125,7 @@ async function start(clearFirst = false): Promise<void> {
     })) as { ok: boolean; error?: string; cwd?: string; profile?: ShellProfile }
     if (!result.ok) {
       running.value = false
+      pendingStartupInput = []
       ElMessage.error(t('terminal.startFailed', { error: result.error ?? t('terminal.unknownError') }))
       return
     }
@@ -134,8 +136,13 @@ async function start(clearFirst = false): Promise<void> {
     if (result.cwd) cwd.value = result.cwd
     tabStore.rename(props.panelId, result.profile?.name ?? profile.name)
     tabStore.setConnection(props.panelId, 'connected', { shell: { profileId: startedProfileId, cwd: cwd.value } })
-    await persistConfig()
     termView.value?.focus()
+    if (pendingStartupInput.length > 0) {
+      const buffered = pendingStartupInput.join('')
+      pendingStartupInput = []
+      void window.api.invoke('local-terminal', 'write', props.panelId, { text: buffered })
+    }
+    void persistConfig()
   } finally {
     starting.value = false
   }
@@ -146,13 +153,17 @@ async function restart(): Promise<void> {
 }
 
 async function stop(): Promise<void> {
+  pendingStartupInput = []
   await window.api.invoke('local-terminal', 'kill', props.panelId)
   running.value = false
   activeProfileId.value = undefined
 }
 
 function onTermData(text: string): void {
-  if (!running.value) return
+  if (!running.value) {
+    if (starting.value) pendingStartupInput.push(text)
+    return
+  }
   void window.api.invoke('local-terminal', 'write', props.panelId, { text })
 }
 

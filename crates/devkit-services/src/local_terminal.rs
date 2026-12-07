@@ -14,12 +14,16 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+
+const COALESCE_WINDOW: Duration = Duration::from_millis(16);
+const COALESCE_MAX_BYTES: usize = 32 * 1024;
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
-    writer: Arc<StdMutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     generation: String,
     output_window: Arc<StdMutex<OutputWindow>>,
@@ -34,6 +38,7 @@ pub struct LocalTerminalService {
     store: Arc<ConfigStore>,
     ui: Arc<dyn HostUiBridge>,
     sessions: Mutex<HashMap<String, PtySession>>,
+    writers: StdMutex<HashMap<String, std_mpsc::Sender<Vec<u8>>>>,
     picked_history: Mutex<HashMap<String, PathBuf>>,
 }
 
@@ -48,6 +53,7 @@ impl LocalTerminalService {
             store,
             ui,
             sessions: Mutex::new(HashMap::new()),
+            writers: StdMutex::new(HashMap::new()),
             picked_history: Mutex::new(HashMap::new()),
         }
     }
@@ -152,6 +158,8 @@ impl LocalTerminalService {
             }
         }
         cmd.cwd(&cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
 
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
@@ -165,7 +173,21 @@ impl LocalTerminalService {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = Arc::new(StdMutex::new(pair.master.take_writer()?));
+        let mut pty_writer = pair.master.take_writer()?;
+
+        // 独立串行写线程：write 无需争抢 tokio sessions 大锁，且保证按键严格 FIFO
+        let (write_tx, write_rx) = std_mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            while let Ok(bytes) = write_rx.recv() {
+                if pty_writer.write_all(&bytes).is_err() {
+                    break;
+                }
+                let _ = pty_writer.flush();
+            }
+        });
+        if let Ok(mut wmap) = self.writers.lock() {
+            wmap.insert(panel_id.to_string(), write_tx.clone());
+        }
 
         let (log_path, raw_log_file) =
             create_session_log(&self.store.data_dir().join("terminal-logs"), "pty", panel_id)?;
@@ -176,81 +198,164 @@ impl LocalTerminalService {
         let pid = panel_id.to_string();
         let generation = format!("lt-{}", GEN_COUNTER.fetch_add(1, Ordering::Relaxed));
         let gen_for_thread = generation.clone();
-        let output_window = Arc::new(StdMutex::new(OutputWindow::new(128 * 1024, 2 * 1024 * 1024)));
+        let output_window = Arc::new(StdMutex::new(OutputWindow::new(256 * 1024, 2 * 1024 * 1024)));
         let win_for_thread = output_window.clone();
         #[cfg(windows)]
-        let writer_for_dsr = writer.clone();
+        let writer_for_dsr = write_tx;
+
+        // 读线程只做纯内核 read，避免被合帧/日志写盘阻塞导致 PTY 缓冲积压
+        let (raw_tx, raw_rx) = std_mpsc::channel::<Result<Vec<u8>, ()>>();
         std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let mut vt_guard = VtGuard::new();
+            let mut buf = [0u8; 16384];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => {
-                        sink.emit(ToolEvent {
-                            tool: "local-terminal".into(),
-                            panel_id: pid.clone(),
-                            event_type: "exit".into(),
-                            payload: json!({ "exitCode": 0 }),
-                        });
+                        let _ = raw_tx.send(Ok(Vec::new()));
                         break;
                     }
                     Ok(n) => {
-                        #[allow(unused_mut)]
-                        let mut raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        #[cfg(windows)]
-                        if raw.contains("\x1b[6n") {
-                            if let Ok(mut w) = writer_for_dsr.lock() {
-                                let _ = w.write_all(b"\x1b[1;1R");
-                                let _ = w.flush();
-                            }
-                            raw = raw.replace("\x1b[6n", "");
-                        }
-                        let clean = clean_log_body(&raw);
-                        if !clean.is_empty() {
-                            if let Ok(mut f) = log_for_thread.lock() {
-                                for line in clean.lines() {
-                                    if !line.trim().is_empty() {
-                                        append_log_line(&mut f, line);
-                                    }
-                                }
-                            }
-                        }
-                        let guarded = vt_guard.push(&raw);
-                        if !guarded.out.is_empty() {
-                            let frames = win_for_thread
-                                .lock()
-                                .map(|mut w| w.push(guarded.out))
-                                .unwrap_or_default();
-                            for frame in frames {
-                                sink.emit(ToolEvent {
-                                    tool: "local-terminal".into(),
-                                    panel_id: pid.clone(),
-                                    event_type: "data".into(),
-                                    payload: json!({
-                                        "generation": gen_for_thread,
-                                        "sequence": frame.seq,
-                                        "text": frame.text
-                                    }),
-                                });
-                            }
+                        if raw_tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
                         }
                     }
                     Err(_) => {
-                        sink.emit(ToolEvent {
-                            tool: "local-terminal".into(),
-                            panel_id: pid.clone(),
-                            event_type: "exit".into(),
-                            payload: json!({ "exitCode": -1 }),
-                        });
+                        let _ = raw_tx.send(Err(()));
                         break;
                     }
                 }
             }
         });
 
+        // 前沿零延迟 + 16ms/32KB 批量合帧线程：交互敲键即时回显，刷屏输出平滑 60fps 合帧
+        std::thread::spawn(move || {
+            let mut vt_guard = VtGuard::new();
+            let mut pending: Vec<u8> = Vec::with_capacity(COALESCE_MAX_BYTES);
+            let mut last_emit = Instant::now() - COALESCE_WINDOW;
+            let mut exit_code: Option<i32> = None;
+
+            let mut flush_pending = |pending: &mut Vec<u8>| {
+                if pending.is_empty() {
+                    return;
+                }
+                #[allow(unused_mut)]
+                let mut raw = String::from_utf8_lossy(pending).into_owned();
+                pending.clear();
+                #[cfg(windows)]
+                if raw.contains("\x1b[6n") {
+                    let _ = writer_for_dsr.send(b"\x1b[1;1R".to_vec());
+                    raw = raw.replace("\x1b[6n", "");
+                }
+                let guarded = vt_guard.push(&raw);
+                if !guarded.out.is_empty() {
+                    let frames = win_for_thread
+                        .lock()
+                        .map(|mut w| w.push(guarded.out))
+                        .unwrap_or_default();
+                    for frame in frames {
+                        sink.emit(ToolEvent {
+                            tool: "local-terminal".into(),
+                            panel_id: pid.clone(),
+                            event_type: "data".into(),
+                            payload: json!({
+                                "generation": gen_for_thread,
+                                "sequence": frame.seq,
+                                "text": frame.text
+                            }),
+                        });
+                    }
+                }
+                // 先推渲染再写磁盘日志，避免磁盘 I/O 拖慢终端刷新
+                let clean = clean_log_body(&raw);
+                if !clean.is_empty() {
+                    if let Ok(mut f) = log_for_thread.lock() {
+                        for line in clean.lines() {
+                            if !line.trim().is_empty() {
+                                append_log_line(&mut f, line);
+                            }
+                        }
+                    }
+                }
+            };
+
+            loop {
+                match raw_rx.recv() {
+                    Ok(Ok(chunk)) if chunk.is_empty() => {
+                        exit_code = Some(0);
+                        break;
+                    }
+                    Ok(Ok(chunk)) => {
+                        pending.extend_from_slice(&chunk);
+                        // 顺手捞光此刻已在队列里的就绪块
+                        while pending.len() < COALESCE_MAX_BYTES {
+                            match raw_rx.try_recv() {
+                                Ok(Ok(c)) if c.is_empty() => {
+                                    exit_code = Some(0);
+                                    break;
+                                }
+                                Ok(Ok(c)) => pending.extend_from_slice(&c),
+                                Ok(Err(())) => {
+                                    exit_code = Some(-1);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        // 如果距上次发射不足 16ms 且未达 32KB，等待窗口合并突发输出
+                        if exit_code.is_none()
+                            && pending.len() < COALESCE_MAX_BYTES
+                            && last_emit.elapsed() < COALESCE_WINDOW
+                        {
+                            let deadline = last_emit + COALESCE_WINDOW;
+                            while pending.len() < COALESCE_MAX_BYTES {
+                                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                    break;
+                                };
+                                match raw_rx.recv_timeout(rem) {
+                                    Ok(Ok(c)) if c.is_empty() => {
+                                        exit_code = Some(0);
+                                        break;
+                                    }
+                                    Ok(Ok(c)) => pending.extend_from_slice(&c),
+                                    Ok(Err(())) => {
+                                        exit_code = Some(-1);
+                                        break;
+                                    }
+                                    Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+                                    Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                                        exit_code = Some(0);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        flush_pending(&mut pending);
+                        last_emit = Instant::now();
+                        if exit_code.is_some() {
+                            break;
+                        }
+                    }
+                    Ok(Err(())) => {
+                        exit_code = Some(-1);
+                        break;
+                    }
+                    Err(_) => {
+                        exit_code = Some(0);
+                        break;
+                    }
+                }
+            }
+
+            flush_pending(&mut pending);
+            sink.emit(ToolEvent {
+                tool: "local-terminal".into(),
+                panel_id: pid,
+                event_type: "exit".into(),
+                payload: json!({ "exitCode": exit_code.unwrap_or(0) }),
+            });
+        });
+
         let session = PtySession {
             master: pair.master,
-            writer,
             child,
             generation,
             output_window,
@@ -268,6 +373,13 @@ impl LocalTerminalService {
     }
 
     async fn kill_session(&self, panel_id: &str) {
+        if let Ok(mut wmap) = self.writers.lock() {
+            if panel_id == "*" {
+                wmap.clear();
+            } else {
+                wmap.remove(panel_id);
+            }
+        }
         let mut map = self.sessions.lock().await;
         if panel_id == "*" {
             for (_, mut s) in map.drain() {
@@ -312,15 +424,14 @@ impl ToolService for LocalTerminalService {
                         .or_else(|| payload.get("data").and_then(Value::as_str))
                         .unwrap_or_default()
                         .to_string();
-                    let map = self.sessions.lock().await;
-                    let Some(s) = map.get(panel_id) else {
-                        return Ok(json!({ "ok": false }));
-                    };
-                    if let Ok(mut w) = s.writer.lock() {
-                        let _ = w.write_all(data.as_bytes());
-                        let _ = w.flush();
-                    }
-                    Ok(json!({ "ok": true }))
+                    let sent = self
+                        .writers
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(panel_id).cloned())
+                        .map(|tx| tx.send(data.into_bytes()).is_ok())
+                        .unwrap_or(false);
+                    Ok(json!({ "ok": sent }))
                 }
                 "output:ack" => {
                     let seq = payload

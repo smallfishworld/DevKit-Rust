@@ -18,7 +18,35 @@ function isTauriRuntime(): boolean {
 const dragPathCache = new WeakMap<File, string>()
 let lastDroppedPaths: string[] = []
 
+// 单例全局事件总线：启动时一次性挂载，避免每个面板挂载时异步 listen 竞态导致丢帧
+const eventListeners = new Map<string, Set<(payload: unknown) => void>>()
+let globalEventReady = false
+
+function eventKey(tool: string, panelId: string, type: string): string {
+  return `${tool}\0${panelId}\0${type}`
+}
+
+function ensureGlobalEventBus(): void {
+  if (globalEventReady || !isTauriRuntime()) return
+  globalEventReady = true
+  void listen<ToolEvent>('tool:event', (event) => {
+    const ev = event.payload
+    if (!ev) return
+    const set = eventListeners.get(eventKey(ev.tool, ev.panelId, ev.type))
+    if (!set || set.size === 0) return
+    for (const fn of set) {
+      fn(ev.payload)
+    }
+  }).catch(() => {
+    globalEventReady = false
+  })
+}
+
+// 按 (tool, panelId) 维护严格串行的写入保序队列，彻底避免快速击键并发 IPC 乱序或丢字
+const writeChains = new Map<string, Promise<unknown>>()
+
 if (isTauriRuntime()) {
+  ensureGlobalEventBus()
   void getCurrentWindow()
     .onDragDropEvent((event) => {
       if (event.payload.type === 'drop') {
@@ -35,14 +63,27 @@ export const api = {
     if (!isTauriRuntime()) {
       return Promise.reject(new Error(`Tauri runtime unavailable for ${tool}:${action}`))
     }
-    return invoke('tool_invoke', {
-      req: {
-        tool,
-        action,
-        panelId,
-        payload: payload ?? null
-      }
-    })
+    const call = (): Promise<unknown> =>
+      invoke('tool_invoke', {
+        req: {
+          tool,
+          action,
+          panelId,
+          payload: payload ?? null
+        }
+      })
+
+    if (action === 'write') {
+      const key = `${tool}\0${panelId}`
+      const prev = writeChains.get(key) ?? Promise.resolve()
+      const next = prev.catch(() => {}).then(call)
+      writeChains.set(key, next)
+      void next.finally(() => {
+        if (writeChains.get(key) === next) writeChains.delete(key)
+      })
+      return next
+    }
+    return call()
   },
 
   dragPath(file: File): string {
@@ -65,24 +106,19 @@ export const api = {
     listener: (payload: unknown) => void
   ): () => void {
     if (!isTauriRuntime()) return () => {}
-    let disposed = false
-    let unlisten: UnlistenFn | null = null
-    void listen<ToolEvent>('tool:event', (event) => {
-      if (disposed) return
-      const ev = event.payload
-      if (ev && ev.tool === tool && ev.panelId === panelId && ev.type === type) {
-        listener(ev.payload)
-      }
-    }).then((fn) => {
-      if (disposed) fn()
-      else unlisten = fn
-    })
+    ensureGlobalEventBus()
+    const key = eventKey(tool, panelId, type)
+    let set = eventListeners.get(key)
+    if (!set) {
+      set = new Set()
+      eventListeners.set(key, set)
+    }
+    set.add(listener)
     return () => {
-      disposed = true
-      if (unlisten) {
-        unlisten()
-        unlisten = null
-      }
+      const cur = eventListeners.get(key)
+      if (!cur) return
+      cur.delete(listener)
+      if (cur.size === 0) eventListeners.delete(key)
     }
   },
 
