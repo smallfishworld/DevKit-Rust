@@ -154,6 +154,73 @@ pub fn apply_portable_update(
     })
 }
 
+/// 单文件便携版原位重命名自更新（Windows/macOS/Linux 通用）：
+/// 1. 将下载好的新版本拷贝到同目录 `*.new`（同分区保证原子 rename）
+/// 2. 将当前正在运行的 `current_exe` 重命名为 `*.old`（Windows 允许重命名运行中的 exe）
+/// 3. 将 `*.new` 重命名为 `current_exe`（失败立即把 `*.old` 改回原名实现无损回滚）
+/// 4. 新版拉起后在启动时清理 `*.old`
+pub fn replace_single_executable_in_place(
+    current_exe: &Path,
+    downloaded_new_exe: &Path,
+) -> Result<PathBuf> {
+    if !downloaded_new_exe.is_file() {
+        return Err(anyhow!(
+            "待替换的新版本文件不存在: {}",
+            downloaded_new_exe.display()
+        ));
+    }
+    let exe_name = current_exe
+        .file_name()
+        .ok_or_else(|| anyhow!("无法确定当前可执行文件名"))?
+        .to_string_lossy();
+    let new_path = current_exe.with_file_name(format!("{exe_name}.new"));
+    let old_path = current_exe.with_file_name(format!("{exe_name}.old"));
+
+    let _ = fs::remove_file(&new_path);
+    let _ = fs::remove_file(&old_path);
+
+    fs::copy(downloaded_new_exe, &new_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755));
+    }
+
+    if let Err(err) = fs::rename(current_exe, &old_path) {
+        let _ = fs::remove_file(&new_path);
+        return Err(anyhow!("重命名旧版可执行文件失败: {err}"));
+    }
+
+    if let Err(err) = fs::rename(&new_path, current_exe) {
+        let _ = fs::rename(&old_path, current_exe);
+        let _ = fs::remove_file(&new_path);
+        return Err(anyhow!("写入新版可执行文件失败（已自动回滚）: {err}"));
+    }
+
+    Ok(old_path)
+}
+
+/// 启动时清理上次原位自更新遗留的 `*.old` / `*.new` 文件（Windows 句柄释放短暂重试）
+pub fn cleanup_stale_old_executable(current_exe: &Path) {
+    let Some(exe_name) = current_exe.file_name().map(|n| n.to_string_lossy()) else {
+        return;
+    };
+    let old_path = current_exe.with_file_name(format!("{exe_name}.old"));
+    let new_path = current_exe.with_file_name(format!("{exe_name}.new"));
+    let _ = fs::remove_file(&new_path);
+    if !old_path.exists() {
+        return;
+    }
+    for attempt in 0..8 {
+        if fs::remove_file(&old_path).is_ok() || !old_path.exists() {
+            break;
+        }
+        if attempt < 7 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +279,30 @@ mod tests {
         let pre = preflight_check(&app_dir, &old_m, &new_m).unwrap();
         assert!(!pre.ok);
         assert_eq!(pre.name_conflicts, vec!["new-plugin.dll".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_place_single_exe_replace_and_cleanup_works() {
+        let root = temp_case_dir("in_place");
+        let app_dir = root.join("app");
+        let dl_dir = root.join("dl");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        let current = app_dir.join("DevKit-portable.exe");
+        let downloaded = dl_dir.join("DevKit-portable.exe");
+        fs::write(&current, b"v1-binary").unwrap();
+        fs::write(&downloaded, b"v2-binary").unwrap();
+
+        let old_path = replace_single_executable_in_place(&current, &downloaded).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"v2-binary");
+        assert_eq!(fs::read(&old_path).unwrap(), b"v1-binary");
+
+        cleanup_stale_old_executable(&current);
+        assert!(!old_path.exists());
+        assert_eq!(fs::read(&current).unwrap(), b"v2-binary");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -351,73 +351,45 @@ impl AppUpdatesService {
         }
 
         let current_exe = std::env::current_exe()?;
-        let app_dir = current_exe
-            .parent()
-            .ok_or_else(|| anyhow!("无法确定当前程序目录"))?
-            .to_path_buf();
-        let exe_name = current_exe
-            .file_name()
-            .ok_or_else(|| anyhow!("无法确定当前程序文件名"))?
-            .to_string_lossy()
-            .into_owned();
         let mut preparing = self.state.lock().await.clone();
         preparing.phase = "preparing".into();
         preparing.message = None;
         self.set_state(preparing).await;
 
-        let handoff_root = self.store.data_dir().join("updates-handoff");
-        let staging_dir = handoff_root.join("staging");
-        let backup_dir = handoff_root.join("backup");
-        let _ = tokio::fs::remove_dir_all(&handoff_root).await;
-        tokio::fs::create_dir_all(&staging_dir).await?;
-        tokio::fs::create_dir_all(&backup_dir).await?;
-
-        // 单文件自更新（类似 Magpie）：复制当前主程序到临时目录以 --devkit-apply-update 模式拉起，
-        // 无需随包附带额外的 devkit-updater.exe。
-        let helper_exe = handoff_root.join(format!("self-updater-{exe_name}"));
-        tokio::fs::copy(&current_exe, &helper_exe).await?;
-
-        tokio::fs::copy(&downloaded, staging_dir.join(&exe_name)).await?;
-        let manifest_json = serde_json::to_string(&vec![exe_name.clone()])?;
-        let old_manifest = handoff_root.join("old-manifest.json");
-        let new_manifest = handoff_root.join("new-manifest.json");
-        tokio::fs::write(&old_manifest, &manifest_json).await?;
-        tokio::fs::write(&new_manifest, &manifest_json).await?;
-
         if std::env::var("DEVKIT_UPDATE_DRY_RUN").ok().as_deref() == Some("1") {
             return Ok(json!({
                 "ok": true,
-                "handoff": "portable-self-updater",
+                "handoff": "portable-in-place",
                 "dryRun": true,
-                "helper": helper_exe.to_string_lossy(),
-                "stagingDir": staging_dir.to_string_lossy()
+                "target": current_exe.to_string_lossy(),
+                "downloaded": downloaded.to_string_lossy()
             }));
         }
 
-        std::process::Command::new(&helper_exe)
-            .arg("--devkit-apply-update")
-            .arg("--app-dir")
-            .arg(&app_dir)
-            .arg("--staging-dir")
-            .arg(&staging_dir)
-            .arg("--backup-dir")
-            .arg(&backup_dir)
-            .arg("--old-manifest")
-            .arg(&old_manifest)
-            .arg("--new-manifest")
-            .arg(&new_manifest)
-            .arg("--wait-ms")
-            .arg("600")
-            .arg("--relaunch")
-            .arg(&current_exe)
+        // 单文件原位重命名自更新：
+        // 1. 当前运行中的 exe 改名为 *.old（Windows 允许重命名运行中的 exe）
+        // 2. 下载的新版原位写入当前 exe 路径（失败自动将 *.old 改回原名）
+        // 3. 直接拉起新版主程序并退出，新版启动时后台自动清理 *.old
+        let exe_for_swap = current_exe.clone();
+        let dl_for_swap = downloaded.clone();
+        tokio::task::spawn_blocking(move || {
+            devkit_updater::swapper::replace_single_executable_in_place(&exe_for_swap, &dl_for_swap)
+        })
+        .await
+        .map_err(|e| anyhow!("更新替换任务异常: {e}"))??;
+
+        let _ = tokio::fs::remove_file(&downloaded).await;
+
+        std::process::Command::new(&current_exe)
+            .env("DEVKIT_UPDATE_HANDOFF", "1")
             .spawn()?;
 
         tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             std::process::exit(0);
         });
 
-        Ok(json!({ "ok": true, "handoff": "portable-self-updater" }))
+        Ok(json!({ "ok": true, "handoff": "portable-in-place" }))
     }
 }
 

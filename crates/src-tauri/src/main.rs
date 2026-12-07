@@ -9,5 +9,14 @@ fn main() {
         }
         return;
     }
+
+    // 后台清理上次原位自更新遗留的 *.old / *.new 备份文件
+    if let Ok(exe) = std::env::current_exe() {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            devkit_updater::swapper::cleanup_stale_old_executable(&exe);
+        });
+    }
+
     devkit::run();
 }
