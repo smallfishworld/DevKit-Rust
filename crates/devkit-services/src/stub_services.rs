@@ -1,6 +1,7 @@
 use crate::config_store::ConfigStore;
 use crate::{BoxFuture, HostUiBridge, ToolService};
 use anyhow::{anyhow, Result};
+use devkit_core::codec::decode_bytes;
 use devkit_core::diff_engine::{diff_folders, diff_hex, diff_text, DEFAULT_MAX_DIFF_ROWS};
 use devkit_core::macro_codec::{import_devkit_macros_json, import_moba_macros};
 use serde_json::{json, Value};
@@ -27,20 +28,46 @@ impl ToolService for QuickCmdsService {
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             match action {
-                "config:get" => Ok(self
-                    .store
-                    .get_section("quickcmds", json!({ "groups": [], "list": [] }))
-                    .await),
+                "config:get" => {
+                    let cur = self
+                        .store
+                        .get_section("quickcmds", json!({ "groups": [], "list": [] }))
+                        .await;
+                    let has_list = cur
+                        .get("list")
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    if !has_list {
+                        // 兼容旧版 Electron config.json 的 camelCase 节名 `quickCmds`
+                        let legacy = self.store.get_section("quickCmds", Value::Null).await;
+                        if legacy.is_object() {
+                            return Ok(legacy);
+                        }
+                    }
+                    Ok(cur)
+                }
                 "config:set" => {
                     self.store.set_section("quickcmds", payload.clone()).await?;
                     Ok(payload)
                 }
                 "export" => {
-                    let list = payload
+                    let mut list = payload
                         .get("list")
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
+                    if list.is_empty() {
+                        let saved = self
+                            .store
+                            .get_section("quickcmds", json!({ "groups": [], "list": [] }))
+                            .await;
+                        list = saved
+                            .get("list")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                    }
                     if list.is_empty() {
                         return Ok(json!({ "ok": false, "code": "EMPTY", "error": "当前没有可导出的快捷命令" }));
                     }
@@ -76,42 +103,53 @@ impl ToolService for QuickCmdsService {
                                 "导入快捷命令（DevKit JSON / MobaXterm 宏）",
                                 vec![(
                                     "Macro Files".into(),
-                                    vec!["json".into(), "mxtmacros".into(), "txt".into()],
+                                    vec!["json".into(), "mxtmacros".into(), "ini".into(), "txt".into()],
                                 )],
                             )
                             .await
                         else {
                             return Ok(json!({ "ok": false, "code": "CANCELLED" }));
                         };
-                        let content = tokio::fs::read_to_string(&path).await?;
-                        let fmt = if path.to_lowercase().ends_with(".mxtmacros")
-                            || !content.trim_start().starts_with('{')
-                                && !content.trim_start().starts_with('[')
-                        {
-                            "moba".to_string()
-                        } else {
-                            "json".to_string()
+                        let bytes = match tokio::fs::read(&path).await {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return Ok(json!({ "ok": false, "error": format!("读取文件失败: {e}") }));
+                            }
                         };
-                        (content, fmt)
+                        let utf8_text = String::from_utf8_lossy(&bytes);
+                        let trimmed = utf8_text.trim_start_matches('\u{feff}').trim_start();
+                        let looks_json = !path.to_lowercase().ends_with(".mxtmacros")
+                            && (trimmed.starts_with('{') || trimmed.starts_with('['));
+                        if looks_json {
+                            (utf8_text.into_owned(), "json".to_string())
+                        } else {
+                            // MobaXterm 宏文件常为 GBK 编码
+                            (decode_bytes(&bytes, "gbk"), "moba".to_string())
+                        }
                     };
                     if format == "moba" {
                         let macros = import_moba_macros(&raw);
+                        if macros.is_empty() {
+                            return Ok(json!({ "ok": false, "error": "未识别出有效的快捷命令（不支持的文件格式）" }));
+                        }
                         Ok(json!({
                             "ok": true,
                             "list": macros,
                             "macros": macros,
-                            "source": "moba",
+                            "source": "mobaxterm",
                             "droppedLegacySteps": 0
                         }))
                     } else {
-                        let res = import_devkit_macros_json(&raw).map_err(|e| anyhow!(e))?;
-                        Ok(json!({
-                            "ok": true,
-                            "list": res.macros,
-                            "macros": res.macros,
-                            "source": "devkit",
-                            "droppedLegacySteps": res.dropped_legacy_steps
-                        }))
+                        match import_devkit_macros_json(&raw) {
+                            Ok(res) => Ok(json!({
+                                "ok": true,
+                                "list": res.macros,
+                                "macros": res.macros,
+                                "source": "devkit",
+                                "droppedLegacySteps": res.dropped_legacy_steps
+                            })),
+                            Err(e) => Ok(json!({ "ok": false, "error": e })),
+                        }
                     }
                 }
                 _ => Ok(json!({ "ok": true })),
