@@ -4,7 +4,7 @@ use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_core::codec::decode_bytes;
 use devkit_core::log_index::IndexedLogFile;
-use devkit_core::logtext::{clean_log_body, tx_audit_line};
+use devkit_core::logtext::{clean_log_body, split_terminal_lines, tx_audit_line};
 use devkit_core::terminal_stream::OutputWindow;
 use devkit_core::transfer::build_ymodem_header_block;
 use devkit_core::vtguard::VtGuard;
@@ -16,12 +16,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 const OUTPUT_MAX_IN_FLIGHT: usize = 256 * 1024;
 const OUTPUT_MAX_QUEUED: usize = 2 * 1024 * 1024;
+const SERIAL_COALESCE_WINDOW: Duration = Duration::from_millis(16);
+const SERIAL_COALESCE_MAX_BYTES: usize = 32 * 1024;
 
 struct SerialSession {
     port: Arc<StdMutex<Box<dyn SerialPort>>>,
@@ -285,70 +288,161 @@ impl SerialService {
         let sink = self.sink.clone();
         let pid = panel_id.to_string();
 
+        // 读线程只做纯串口读取，避免被合帧/日志写盘拖慢导致硬件 FIFO 溢出
+        let (raw_tx, raw_rx) = std_mpsc::channel::<Result<Vec<u8>, String>>();
         std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let mut vt_guard = VtGuard::new();
+            let mut buf = [0u8; 8192];
             while !stop_clone.load(Ordering::Relaxed) {
                 match reader.read(&mut buf) {
                     Ok(n) if n > 0 => {
-                        let total_rx = rx_clone.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-                        let total_tx = tx_clone.load(Ordering::Relaxed);
-                        let rx_ts = host_timestamp();
-                        let enc = enc_clone
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| "utf8".into());
-                        let decoded = decode_bytes(&buf[..n], &enc);
-                        let safe_text = red_clone
-                            .lock()
-                            .map(|mut r| r.redact_chunk(&decoded))
-                            .unwrap_or(decoded);
-
-                        let clean = clean_log_body(&safe_text);
-                        if !clean.is_empty() {
-                            if let Ok(mut f) = log_clone.lock() {
-                                let _ = writeln!(f, "{rx_ts} {clean}");
-                            }
-                        }
-
-                        let guarded = vt_guard.push(&safe_text);
-                        if !guarded.out.is_empty() {
-                            let (frames, stats) = win_clone
-                                .lock()
-                                .map(|mut w| (w.push(guarded.out), w.stats()))
-                                .unwrap_or_default();
-                            for frame in frames {
-                                sink.emit(ToolEvent {
-                                    tool: "serial".into(),
-                                    panel_id: pid.clone(),
-                                    event_type: "data".into(),
-                                    payload: json!({
-                                        "generation": format!("ser-{}", connection_id),
-                                        "sequence": frame.seq,
-                                        "seq": frame.seq,
-                                        "text": frame.text,
-                                        "bytes": &buf[..n],
-                                        "rxBytes": total_rx,
-                                        "txBytes": total_tx,
-                                        "vtStats": guarded.stats,
-                                        "flow": stats
-                                    }),
-                                });
-                            }
+                        if raw_tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
                         }
                     }
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                     Err(e) => {
-                        sink.emit(ToolEvent {
-                            tool: "serial".into(),
-                            panel_id: pid.clone(),
-                            event_type: "error".into(),
-                            payload: Value::String(e.to_string()),
-                        });
+                        let _ = raw_tx.send(Err(e.to_string()));
                         break;
                     }
                 }
+            }
+        });
+
+        // 前沿零延迟 + 16ms/32KB 批量合帧 + 跨批行拼接（消除落盘幻影空行）
+        std::thread::spawn(move || {
+            let mut vt_guard = VtGuard::new();
+            let mut pending: Vec<u8> = Vec::with_capacity(SERIAL_COALESCE_MAX_BYTES);
+            let mut log_carry = String::new();
+            let mut last_emit = Instant::now() - SERIAL_COALESCE_WINDOW;
+            let mut fatal_err: Option<String> = None;
+
+            let mut flush_pending = |pending: &mut Vec<u8>, log_carry: &mut String| {
+                if pending.is_empty() {
+                    return;
+                }
+                let chunk_len = pending.len();
+                let total_rx =
+                    rx_clone.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
+                let total_tx = tx_clone.load(Ordering::Relaxed);
+                let rx_ts = host_timestamp();
+                let enc = enc_clone
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| "utf8".into());
+                let decoded = decode_bytes(pending, &enc);
+                pending.clear();
+                let safe_text = red_clone
+                    .lock()
+                    .map(|mut r| r.redact_chunk(&decoded))
+                    .unwrap_or(decoded);
+
+                // 先推渲染，再写磁盘归档，避免磁盘 I/O 拖慢终端刷新
+                let guarded = vt_guard.push(&safe_text);
+                if !guarded.out.is_empty() {
+                    let (frames, stats) = win_clone
+                        .lock()
+                        .map(|mut w| (w.push(guarded.out), w.stats()))
+                        .unwrap_or_default();
+                    for frame in frames {
+                        sink.emit(ToolEvent {
+                            tool: "serial".into(),
+                            panel_id: pid.clone(),
+                            event_type: "data".into(),
+                            payload: json!({
+                                "generation": format!("ser-{}", connection_id),
+                                "sequence": frame.seq,
+                                "seq": frame.seq,
+                                "text": frame.text,
+                                "bytes": chunk_len,
+                                "rxBytes": total_rx,
+                                "txBytes": total_tx,
+                                "vtStats": guarded.stats,
+                                "flow": stats
+                            }),
+                        });
+                    }
+                }
+
+                // 跨批行拼接：仅对完整换行写入时间戳，消除跨批幻影空行与断行
+                let clean = clean_log_body(&safe_text);
+                if !clean.is_empty() {
+                    let mut combined = String::with_capacity(log_carry.len() + clean.len());
+                    combined.push_str(log_carry);
+                    combined.push_str(&clean);
+                    let (lines, next_carry) = split_terminal_lines(&combined);
+                    *log_carry = next_carry;
+                    if !lines.is_empty() {
+                        if let Ok(mut f) = log_clone.lock() {
+                            for line in lines {
+                                let _ = writeln!(f, "{rx_ts} {line}");
+                            }
+                        }
+                    }
+                }
+            };
+
+            loop {
+                match raw_rx.recv() {
+                    Ok(Ok(chunk)) => {
+                        pending.extend_from_slice(&chunk);
+                        while pending.len() < SERIAL_COALESCE_MAX_BYTES {
+                            match raw_rx.try_recv() {
+                                Ok(Ok(c)) => pending.extend_from_slice(&c),
+                                Ok(Err(e)) => {
+                                    fatal_err = Some(e);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if fatal_err.is_none()
+                            && pending.len() < SERIAL_COALESCE_MAX_BYTES
+                            && last_emit.elapsed() < SERIAL_COALESCE_WINDOW
+                        {
+                            let deadline = last_emit + SERIAL_COALESCE_WINDOW;
+                            while pending.len() < SERIAL_COALESCE_MAX_BYTES {
+                                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                    break;
+                                };
+                                match raw_rx.recv_timeout(rem) {
+                                    Ok(Ok(c)) => pending.extend_from_slice(&c),
+                                    Ok(Err(e)) => {
+                                        fatal_err = Some(e);
+                                        break;
+                                    }
+                                    Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+                                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                        }
+                        flush_pending(&mut pending, &mut log_carry);
+                        last_emit = Instant::now();
+                        if fatal_err.is_some() {
+                            break;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        fatal_err = Some(e);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            flush_pending(&mut pending, &mut log_carry);
+            if !log_carry.trim().is_empty() {
+                if let Ok(mut f) = log_clone.lock() {
+                    let _ = writeln!(f, "{} {}", host_timestamp(), log_carry);
+                }
+            }
+            if let Some(err_msg) = fatal_err {
+                sink.emit(ToolEvent {
+                    tool: "serial".into(),
+                    panel_id: pid,
+                    event_type: "error".into(),
+                    payload: json!({ "message": err_msg }),
+                });
             }
         });
 
@@ -723,7 +817,18 @@ impl ToolService for SerialService {
                         Ok(json!({ "ok": false, "canceled": true }))
                     }
                 }
-                "view:visible" | "log:note" => Ok(json!({ "ok": true })),
+                "view:visible" => Ok(json!({ "ok": true })),
+                "log:note" => {
+                    if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                        let map = self.sessions.lock().await;
+                        if let Some(s) = map.get(panel_id) {
+                            if let Ok(mut f) = s.log_file.lock() {
+                                let _ = writeln!(f, "{} {text}", host_timestamp());
+                            }
+                        }
+                    }
+                    Ok(json!({ "ok": true }))
+                }
                 "signals" => {
                     let map = self.sessions.lock().await;
                     if let Some(s) = map.get(panel_id) {
