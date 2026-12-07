@@ -8,8 +8,47 @@ use sha2::{Digest, Sha256};
 #[serde(rename_all = "lowercase")]
 pub enum DistributionKind {
     Installer,
+    Zip,
     Portable,
     Unsupported,
+}
+
+/// 根据程序所在目录的标识文件或卸载程序识别当前 Windows 分发形态（安装版 / 解压版 / 便携单文件版）
+pub fn detect_distribution_kind_in_dir(app_dir: &std::path::Path) -> DistributionKind {
+    let marker = app_dir.join(".devkit-distribution");
+    if let Ok(raw) = std::fs::read_to_string(&marker) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "installer" => return DistributionKind::Installer,
+            "zip" => return DistributionKind::Zip,
+            "portable" => return DistributionKind::Portable,
+            _ => {}
+        }
+    }
+    // NSIS 安装版固定在安装目录生成 uninstall.exe（大小写不敏感检查）
+    if app_dir.join("uninstall.exe").is_file() || app_dir.join("Uninstall.exe").is_file() {
+        return DistributionKind::Installer;
+    }
+    DistributionKind::Portable
+}
+
+/// 识别当前运行实例的分发形态（Windows 自动识别安装版 / 解压版 / 便携版；非 Windows 为 Unsupported）
+pub fn detect_distribution_kind(current_exe: &std::path::Path) -> DistributionKind {
+    if !cfg!(target_os = "windows") {
+        return DistributionKind::Unsupported;
+    }
+    let Some(dir) = current_exe.parent() else {
+        return DistributionKind::Portable;
+    };
+    detect_distribution_kind_in_dir(dir)
+}
+
+/// 各 Windows 分发形态对应的固定发布包名（不带版本号，避免升级后解压目录名变动）
+pub fn expected_windows_asset_name(kind: DistributionKind) -> &'static str {
+    match kind {
+        DistributionKind::Installer => "DevKit-setup-win-x64.exe",
+        DistributionKind::Zip => "DevKit-win-x64.zip",
+        DistributionKind::Portable | DistributionKind::Unsupported => "DevKit-portable.exe",
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,5 +191,49 @@ mod tests {
         let hex = sha256_hex(b"devkit-rust");
         assert!(verify_sha256(b"devkit-rust", &hex));
         assert!(!verify_sha256(b"devkit-rust!", &hex));
+    }
+
+    #[test]
+    fn detects_installer_zip_and_portable_distributions() {
+        let root = std::env::temp_dir().join(format!("devkit_dist_detect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let portable_dir = root.join("portable");
+        std::fs::create_dir_all(&portable_dir).unwrap();
+        assert_eq!(
+            detect_distribution_kind_in_dir(&portable_dir),
+            DistributionKind::Portable
+        );
+
+        let zip_dir = root.join("zip");
+        std::fs::create_dir_all(&zip_dir).unwrap();
+        std::fs::write(zip_dir.join(".devkit-distribution"), "zip\n").unwrap();
+        assert_eq!(
+            detect_distribution_kind_in_dir(&zip_dir),
+            DistributionKind::Zip
+        );
+
+        let inst_dir = root.join("installer");
+        std::fs::create_dir_all(&inst_dir).unwrap();
+        std::fs::write(inst_dir.join("uninstall.exe"), b"stub").unwrap();
+        assert_eq!(
+            detect_distribution_kind_in_dir(&inst_dir),
+            DistributionKind::Installer
+        );
+
+        assert_eq!(
+            expected_windows_asset_name(DistributionKind::Installer),
+            "DevKit-setup-win-x64.exe"
+        );
+        assert_eq!(
+            expected_windows_asset_name(DistributionKind::Zip),
+            "DevKit-win-x64.zip"
+        );
+        assert_eq!(
+            expected_windows_asset_name(DistributionKind::Portable),
+            "DevKit-portable.exe"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2,14 +2,16 @@ use crate::config_store::ConfigStore;
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_updater::github::{
-    download_with_resume_progress, is_newer_version, parse_fallback_redirect, parse_sha256_sidecar,
-    sanitize_mirrors, ReleaseCandidate,
+    download_with_resume_progress, extract_release_notes_from_tag_page, is_newer_version,
+    parse_fallback_redirect, parse_sha256_sidecar, sanitize_mirrors, ReleaseCandidate,
 };
-use devkit_updater::{DistributionKind, UpdateState};
+use devkit_updater::{
+    detect_distribution_kind, expected_windows_asset_name, DistributionKind, UpdateState,
+};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const REPO_API_LATEST: &str =
@@ -17,14 +19,24 @@ const REPO_API_LATEST: &str =
 const REPO_WEB_BASE: &str = "https://github.com/smallfishworld/DevKit-Rust";
 const RELEASE_HOME: &str = "https://github.com/smallfishworld/DevKit-Rust/releases";
 const APP_UPDATES_PANEL: &str = "workbench";
+const API_FALLBACK_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+enum CheckOutcome {
+    Available(ReleaseCandidate),
+    Current,
+    Publishing,
+    Failed(String),
+}
 
 pub struct AppUpdatesService {
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
     ui: Arc<dyn HostUiBridge>,
     client: reqwest::Client,
+    format: DistributionKind,
     state: Mutex<UpdateState>,
     downloaded_path: Mutex<Option<PathBuf>>,
+    api_fallback_until: Mutex<Option<Instant>>,
 }
 
 impl AppUpdatesService {
@@ -33,13 +45,16 @@ impl AppUpdatesService {
         store: Arc<ConfigStore>,
         ui: Arc<dyn HostUiBridge>,
     ) -> Self {
-        let format = if cfg!(target_os = "windows") {
-            DistributionKind::Portable
-        } else {
-            DistributionKind::Unsupported
-        };
+        let format = std::env::current_exe()
+            .map(|exe| detect_distribution_kind(&exe))
+            .unwrap_or(if cfg!(target_os = "windows") {
+                DistributionKind::Portable
+            } else {
+                DistributionKind::Unsupported
+            });
         let client = reqwest::Client::builder()
             .user_agent(format!("DevKit-Rust/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -47,8 +62,10 @@ impl AppUpdatesService {
             store,
             ui,
             client,
+            format,
             state: Mutex::new(UpdateState::idle(env!("CARGO_PKG_VERSION"), format)),
             downloaded_path: Mutex::new(None),
+            api_fallback_until: Mutex::new(None),
         }
     }
 
@@ -62,9 +79,9 @@ impl AppUpdatesService {
         });
     }
 
-    fn expected_asset_name() -> &'static str {
+    fn expected_asset_name(&self) -> &'static str {
         if cfg!(target_os = "windows") {
-            "DevKit-portable.exe"
+            expected_windows_asset_name(self.format)
         } else if cfg!(target_os = "macos") {
             "DevKit-macos-arm64.tar.gz"
         } else {
@@ -72,13 +89,168 @@ impl AppUpdatesService {
         }
     }
 
+    /// 零配额 GitHub Releases 网页检查通道（首选，避免触发匿名 API 403/429 限流）
+    async fn check_via_web_page(
+        &self,
+        current: &str,
+        web_base: &str,
+        asset_name: &str,
+    ) -> Option<CheckOutcome> {
+        let page_resp = self
+            .client
+            .get(format!("{}/releases/latest", web_base.trim_end_matches('/')))
+            .send()
+            .await
+            .ok()?;
+        if !page_resp.status().is_success() {
+            return None;
+        }
+        let final_url = page_resp.url().to_string();
+        let (tag, asset_url, sha_url) =
+            parse_fallback_redirect(&final_url, web_base, asset_name).ok()?;
+        let version = tag.trim_start_matches('v').to_string();
+        if !is_newer_version(current, &version) {
+            return Some(CheckOutcome::Current);
+        }
+        let html = page_resp.text().await.unwrap_or_default();
+        let notes = extract_release_notes_from_tag_page(&html)
+            .unwrap_or_else(|| "未能读取发布说明，请到 GitHub 发布页查看。".into());
+
+        // 若新版本刚发布、CI 仍在上传附件（404），明确返回 publishing 而非报错
+        let sha_resp = self.client.get(&sha_url).send().await.ok()?;
+        if sha_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Some(CheckOutcome::Publishing);
+        }
+        if !sha_resp.status().is_success() {
+            return None;
+        }
+        let sha_txt = sha_resp.text().await.ok()?;
+        let sha256 = parse_sha256_sidecar(&sha_txt).ok()?;
+
+        let head = self.client.head(&asset_url).send().await.ok()?;
+        if head.status() == reqwest::StatusCode::NOT_FOUND {
+            return Some(CheckOutcome::Publishing);
+        }
+        if !head.status().is_success() {
+            return None;
+        }
+        let bytes = head
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if bytes == 0 {
+            return Some(CheckOutcome::Publishing);
+        }
+
+        Some(CheckOutcome::Available(ReleaseCandidate {
+            version,
+            tag,
+            asset_name: asset_name.into(),
+            download_url: asset_url,
+            bytes,
+            sha256,
+            notes,
+            via_fallback: true,
+        }))
+    }
+
+    /// GitHub API 兜底检查通道（仅当网页通道失败或测试显式覆盖 API URL 时调用）
+    async fn check_via_api(
+        &self,
+        current: &str,
+        api_url: &str,
+        asset_name: &str,
+    ) -> CheckOutcome {
+        let resp = match self.client.get(api_url).send().await {
+            Ok(r) => r,
+            Err(e) => return CheckOutcome::Failed(format!("网络请求失败: {e}")),
+        };
+        if !resp.status().is_success() {
+            return CheckOutcome::Failed(format!(
+                "检查更新失败，服务器返回 HTTP {}",
+                resp.status().as_u16()
+            ));
+        }
+        let body: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => return CheckOutcome::Failed(format!("解析发布信息失败: {e}")),
+        };
+        if body.get("draft").and_then(Value::as_bool) == Some(true)
+            || body.get("prerelease").and_then(Value::as_bool) == Some(true)
+        {
+            return CheckOutcome::Current;
+        }
+        let tag = body
+            .get("tag_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let version = tag.trim_start_matches('v').to_string();
+        if !is_newer_version(current, &version) {
+            return CheckOutcome::Current;
+        }
+        let raw_notes = body.get("body").and_then(Value::as_str).unwrap_or("");
+        let notes = raw_notes
+            .split("## 下载")
+            .next()
+            .unwrap_or(raw_notes)
+            .trim()
+            .chars()
+            .take(24_000)
+            .collect();
+        let assets = body
+            .get("assets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let asset = assets
+            .iter()
+            .find(|a| a.get("name").and_then(Value::as_str) == Some(asset_name));
+        let sha_asset = assets.iter().find(|a| {
+            a.get("name").and_then(Value::as_str) == Some(format!("{asset_name}.sha256").as_str())
+        });
+        let Some(a) = asset else {
+            return CheckOutcome::Publishing;
+        };
+        let dl = a
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let bytes = a.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let mut sha256 = String::new();
+        if let Some(sa) = sha_asset {
+            if let Some(surl) = sa.get("browser_download_url").and_then(Value::as_str) {
+                if let Ok(sr) = self.client.get(surl).send().await {
+                    if let Ok(txt) = sr.text().await {
+                        sha256 = parse_sha256_sidecar(&txt).unwrap_or_default();
+                    }
+                }
+            }
+        }
+        if dl.is_empty() || bytes == 0 || sha256.is_empty() {
+            return CheckOutcome::Publishing;
+        }
+        CheckOutcome::Available(ReleaseCandidate {
+            version,
+            tag,
+            asset_name: asset_name.into(),
+            download_url: dl,
+            bytes,
+            sha256,
+            notes,
+            via_fallback: false,
+        })
+    }
+
     async fn check_latest(&self) -> Result<Value> {
         let current = env!("CARGO_PKG_VERSION");
-        let asset_name = Self::expected_asset_name();
-        let api_url = std::env::var("DEVKIT_UPDATE_API_URL")
+        let asset_name = self.expected_asset_name();
+        let custom_api = std::env::var("DEVKIT_UPDATE_API_URL")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| REPO_API_LATEST.to_string());
+            .filter(|s| !s.trim().is_empty());
         let web_base = std::env::var("DEVKIT_UPDATE_WEB_BASE")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -90,117 +262,38 @@ impl AppUpdatesService {
         checking.message_code = None;
         self.set_state(checking).await;
 
-        let resp = self.client.get(&api_url).send().await;
-        let mut error_detail: Option<String> = None;
-        let candidate = match resp {
-            Ok(r) if r.status().is_success() => {
-                let body: Value = r.json().await?;
-                let tag = body
-                    .get("tag_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let version = tag.trim_start_matches('v').to_string();
-                let notes = body
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let assets = body
-                    .get("assets")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let asset = assets
-                    .iter()
-                    .find(|a| a.get("name").and_then(Value::as_str) == Some(asset_name));
-                let sha_asset = assets.iter().find(|a| {
-                    a.get("name").and_then(Value::as_str)
-                        == Some(format!("{asset_name}.sha256").as_str())
-                });
-                if let Some(a) = asset {
-                    let dl = a
-                        .get("browser_download_url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let bytes = a.get("size").and_then(Value::as_u64).unwrap_or(0);
-                    let mut sha256 = String::new();
-                    if let Some(sa) = sha_asset {
-                        if let Some(surl) = sa.get("browser_download_url").and_then(Value::as_str) {
-                            if let Ok(sr) = self.client.get(surl).send().await {
-                                if let Ok(txt) = sr.text().await {
-                                    sha256 = parse_sha256_sidecar(&txt).unwrap_or_default();
-                                }
-                            }
-                        }
-                    }
-                    Some(ReleaseCandidate {
-                        version,
-                        tag,
-                        asset_name: asset_name.into(),
-                        download_url: dl,
-                        bytes,
-                        sha256,
-                        notes,
-                        via_fallback: false,
-                    })
-                } else {
-                    error_detail = Some(format!("未找到适配当前平台的发布包 ({asset_name})"));
-                    None
-                }
-            }
-            Ok(r) if r.status().as_u16() == 403 || r.status().as_u16() == 429 => {
-                // GitHub API 匿名限流 -> 回退零配额发布页通道
-                let page_resp = self
-                    .client
-                    .get(format!("{web_base}/releases/latest"))
-                    .send()
-                    .await?;
-                let final_url = page_resp.url().to_string();
-                let (tag, asset_url, sha_url) =
-                    parse_fallback_redirect(&final_url, &web_base, asset_name)?;
-                let sha_txt = self.client.get(&sha_url).send().await?.text().await?;
-                let sha256 = parse_sha256_sidecar(&sha_txt)?;
-                let head = self.client.head(&asset_url).send().await?;
-                let bytes = head
-                    .headers()
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                Some(ReleaseCandidate {
-                    version: tag.trim_start_matches('v').to_string(),
-                    tag,
-                    asset_name: asset_name.into(),
-                    download_url: asset_url,
-                    bytes,
-                    sha256,
-                    notes: String::new(),
-                    via_fallback: true,
-                })
-            }
-            Ok(r) => {
-                error_detail = Some(format!("检查更新失败，服务器返回 HTTP {}", r.status().as_u16()));
-                None
-            }
-            Err(e) => {
-                error_detail = Some(format!("网络请求失败: {e}"));
-                None
+        // 策略对齐老版 9e62944：优先零配额 Releases 网页通道；仅网页失败时按 15 分钟冷却降级 API。
+        // 若测试显式配置了 DEVKIT_UPDATE_API_URL，则直接走该地址。
+        let outcome = if let Some(api_url) = custom_api {
+            self.check_via_api(current, &api_url, asset_name).await
+        } else if let Some(web_res) = self.check_via_web_page(current, &web_base, asset_name).await
+        {
+            web_res
+        } else {
+            let mut guard = self.api_fallback_until.lock().await;
+            let now = Instant::now();
+            if guard.map(|until| now < until).unwrap_or(false) {
+                CheckOutcome::Failed("GitHub 发布页暂不可用，请稍后重试".into())
+            } else {
+                *guard = Some(now + API_FALLBACK_COOLDOWN);
+                drop(guard);
+                self.check_via_api(current, REPO_API_LATEST, asset_name)
+                    .await
             }
         };
 
         let mut next = self.state.lock().await.clone();
-        if let Some(cand) = candidate {
-            if is_newer_version(current, &cand.version) {
+        match outcome {
+            CheckOutcome::Available(cand) => {
                 next.phase = "available".into();
                 next.release = Some(cand);
-                next.installable = Some(cfg!(target_os = "windows"));
+                next.installable = Some(self.format != DistributionKind::Unsupported);
                 next.received = None;
                 next.speed = None;
                 next.message = None;
                 next.message_code = None;
-            } else {
+            }
+            CheckOutcome::Current => {
                 next.phase = "current".into();
                 next.release = None;
                 next.installable = None;
@@ -209,13 +302,21 @@ impl AppUpdatesService {
                 next.message = None;
                 next.message_code = None;
             }
-        } else {
-            next.phase = "check-failed".into();
-            next.release = None;
-            next.message = Some(
-                error_detail.unwrap_or_else(|| "未检测到可用的新版本或当前处于离线状态".into()),
-            );
-            next.message_code = Some("UPDATE_CHECK_FAILED".into());
+            CheckOutcome::Publishing => {
+                next.phase = "publishing".into();
+                next.release = None;
+                next.installable = None;
+                next.received = None;
+                next.speed = None;
+                next.message = Some("新版本安装包正在构建上传中，请稍后再试".into());
+                next.message_code = None;
+            }
+            CheckOutcome::Failed(err) => {
+                next.phase = "check-failed".into();
+                next.release = None;
+                next.message = Some(err);
+                next.message_code = Some("UPDATE_CHECK_FAILED".into());
+            }
         }
         self.set_state(next.clone()).await;
         Ok(serde_json::to_value(next)?)
@@ -359,37 +460,73 @@ impl AppUpdatesService {
         if std::env::var("DEVKIT_UPDATE_DRY_RUN").ok().as_deref() == Some("1") {
             return Ok(json!({
                 "ok": true,
-                "handoff": "portable-in-place",
+                "handoff": format!("{:?}", self.format).to_ascii_lowercase(),
                 "dryRun": true,
                 "target": current_exe.to_string_lossy(),
                 "downloaded": downloaded.to_string_lossy()
             }));
         }
 
-        // 单文件原位重命名自更新：
-        // 1. 当前运行中的 exe 改名为 *.old（Windows 允许重命名运行中的 exe）
-        // 2. 下载的新版原位写入当前 exe 路径（失败自动将 *.old 改回原名）
-        // 3. 直接拉起新版主程序并退出，新版启动时后台自动清理 *.old
-        let exe_for_swap = current_exe.clone();
-        let dl_for_swap = downloaded.clone();
-        tokio::task::spawn_blocking(move || {
-            devkit_updater::swapper::replace_single_executable_in_place(&exe_for_swap, &dl_for_swap)
-        })
-        .await
-        .map_err(|e| anyhow!("更新替换任务异常: {e}"))??;
+        // 按 Windows 分发形态分别执行安全升级（全部已完成 SHA-256 校验）：
+        // - Installer: 拉起官方 NSIS 安装包原位覆盖升级并维护开始菜单/注册表，主程序退出让出文件锁
+        // - Zip: 从 ZIP 提取新 DevKit.exe 原位重命名替换，100% 保留目录内所有用户文件
+        // - Portable: 单文件原位重命名替换（当前 exe -> *.old，新版 -> 当前 exe，失败自动回滚）
+        match self.format {
+            DistributionKind::Installer => {
+                std::process::Command::new(&downloaded)
+                    .env("DEVKIT_UPDATE_HANDOFF", "1")
+                    .spawn()?;
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    std::process::exit(0);
+                });
+                Ok(json!({ "ok": true, "handoff": "installer-setup" }))
+            }
+            DistributionKind::Zip => {
+                let exe_for_swap = current_exe.clone();
+                let dl_for_swap = downloaded.clone();
+                tokio::task::spawn_blocking(move || {
+                    devkit_updater::swapper::replace_from_zip_archive(&exe_for_swap, &dl_for_swap)
+                })
+                .await
+                .map_err(|e| anyhow!("解压版更新替换任务异常: {e}"))??;
 
-        let _ = tokio::fs::remove_file(&downloaded).await;
+                let _ = tokio::fs::remove_file(&downloaded).await;
+                std::process::Command::new(&current_exe)
+                    .env("DEVKIT_UPDATE_HANDOFF", "1")
+                    .spawn()?;
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    std::process::exit(0);
+                });
+                Ok(json!({ "ok": true, "handoff": "zip-in-place" }))
+            }
+            DistributionKind::Portable => {
+                let exe_for_swap = current_exe.clone();
+                let dl_for_swap = downloaded.clone();
+                tokio::task::spawn_blocking(move || {
+                    devkit_updater::swapper::replace_single_executable_in_place(
+                        &exe_for_swap,
+                        &dl_for_swap,
+                    )
+                })
+                .await
+                .map_err(|e| anyhow!("便携版更新替换任务异常: {e}"))??;
 
-        std::process::Command::new(&current_exe)
-            .env("DEVKIT_UPDATE_HANDOFF", "1")
-            .spawn()?;
-
-        tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-            std::process::exit(0);
-        });
-
-        Ok(json!({ "ok": true, "handoff": "portable-in-place" }))
+                let _ = tokio::fs::remove_file(&downloaded).await;
+                std::process::Command::new(&current_exe)
+                    .env("DEVKIT_UPDATE_HANDOFF", "1")
+                    .spawn()?;
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    std::process::exit(0);
+                });
+                Ok(json!({ "ok": true, "handoff": "portable-in-place" }))
+            }
+            DistributionKind::Unsupported => {
+                Err(anyhow!("当前平台不支持应用内自动替换，请前往 GitHub 发布页下载"))
+            }
+        }
     }
 }
 
