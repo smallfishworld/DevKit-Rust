@@ -8,6 +8,7 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { usePanelMessage } from '@renderer/composables/panelOverlays'
+import { useNativeFileDrop } from '@renderer/composables/useNativeFileDrop'
 import { Close, Document, Files, FolderOpened, Operation, Plus } from '@element-plus/icons-vue'
 import TextCompareView from '../components/diff/TextCompareView.vue'
 import HexCompareView from '../components/diff/HexCompareView.vue'
@@ -112,7 +113,59 @@ function onUpdateTabTitle(tabId: string, title: string): void {
 
 // ---------- 拖放：拖文件/目录到面板 → 自动切模式或新建会话 ----------
 const { statPath } = useDiff()
+const diffRootRef = ref<HTMLElement | null>(null)
 const dropOver = ref(false)
+
+async function handleDroppedPaths(paths: string[], dropX?: number): Promise<void> {
+  if (paths.length === 0) return
+  const st = await statPath(paths[0])
+  if (!st.ok) {
+    ElMessage.warning(t('diffShell.inaccessible'))
+    return
+  }
+  const cur = activeTab.value
+  const isRightHalf =
+    typeof dropX === 'number' && diffRootRef.value
+      ? dropX > diffRootRef.value.getBoundingClientRect().left + diffRootRef.value.getBoundingClientRect().width / 2
+      : false
+
+  if (st.isDir) {
+    const dirPayload =
+      paths.length > 1
+        ? { left: paths[0], right: paths[1], seq: ++pendingSeq }
+        : isRightHalf
+          ? { left: '', right: paths[0], seq: ++pendingSeq }
+          : { left: paths[0], right: '', seq: ++pendingSeq }
+    if (cur && cur.mode === 'folder') {
+      cur.pendingDir = dirPayload
+    } else {
+      createTab('folder', { title: baseName(paths[0]), pendingDir: dirPayload })
+    }
+  } else if (paths.length > 1) {
+    const filePayload = { left: paths[0], right: paths[1], hex: cur?.mode === 'hex', seq: ++pendingSeq }
+    if (cur && (cur.mode === 'text' || cur.mode === 'hex')) {
+      cur.pendingFile = filePayload
+    } else {
+      createTab('text', { title: `${baseName(paths[0])} ⇄ ${baseName(paths[1])}`, pendingFile: filePayload })
+    }
+  } else if (cur && (cur.mode === 'text' || cur.mode === 'hex')) {
+    cur.pendingFile = isRightHalf
+      ? { left: '', right: paths[0], hex: cur.mode === 'hex', seq: ++pendingSeq }
+      : { left: paths[0], right: '', hex: cur.mode === 'hex', seq: ++pendingSeq }
+  } else {
+    createTab('text', {
+      title: baseName(paths[0]),
+      pendingFile: { left: paths[0], right: '', hex: false, seq: ++pendingSeq }
+    })
+  }
+}
+
+useNativeFileDrop(diffRootRef, {
+  onOver: (over) => {
+    dropOver.value = over
+  },
+  onDrop: (paths, ev) => handleDroppedPaths(paths.slice(0, 2), ev.x)
+})
 
 async function onPanelDrop(e: DragEvent): Promise<void> {
   if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes('Files')) return
@@ -130,28 +183,7 @@ async function onPanelDrop(e: DragEvent): Promise<void> {
       /* ignore */
     }
   }
-  if (paths.length === 0) return
-  const st = await statPath(paths[0])
-  if (!st.ok) {
-    ElMessage.warning(t('diffShell.inaccessible'))
-    return
-  }
-  const cur = activeTab.value
-  if (st.isDir) {
-    const dirPayload = { left: paths[0], right: paths.length > 1 ? paths[1] : '', seq: ++pendingSeq }
-    if (cur && cur.mode === 'folder') {
-      cur.pendingDir = dirPayload
-    } else {
-      createTab('folder', { title: baseName(paths[0]), pendingDir: dirPayload })
-    }
-  } else if (paths.length > 1) {
-    const filePayload = { left: paths[0], right: paths[1], hex: false, seq: ++pendingSeq }
-    if (cur && cur.mode === 'text') {
-      cur.pendingFile = filePayload
-    } else {
-      createTab('text', { title: `${baseName(paths[0])} ⇄ ${baseName(paths[1])}`, pendingFile: filePayload })
-    }
-  }
+  await handleDroppedPaths(paths, e.clientX)
 }
 
 function onPanelDragOver(e: DragEvent): void {
@@ -164,6 +196,7 @@ function onPanelDragOver(e: DragEvent): void {
 
 <template>
   <div
+    ref="diffRootRef"
     class="panel diff-panel bc-workbench"
     :class="{ 'drop-over': dropOver }"
     @dragover="onPanelDragOver"

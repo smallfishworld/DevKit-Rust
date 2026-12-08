@@ -604,6 +604,49 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(ev) = event {
+                // wry WebView2 (Windows) 通过 ScreenToClient 返回物理像素，需除以 DPI 缩放换算为 CSS 逻辑像素；
+                // wry WKWebView (macOS) 与 WebKitGTK (Linux) 直接返回逻辑像素，无需再除。
+                #[cfg(target_os = "windows")]
+                let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
+                #[cfg(not(target_os = "windows"))]
+                let scale = 1.0_f64;
+                let label = window.label().to_string();
+                let payload = match ev {
+                    tauri::DragDropEvent::Enter { paths, position } => serde_json::json!({
+                        "type": "enter",
+                        "windowLabel": label,
+                        "paths": paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                        "x": position.x / scale,
+                        "y": position.y / scale
+                    }),
+                    tauri::DragDropEvent::Over { position } => serde_json::json!({
+                        "type": "over",
+                        "windowLabel": label,
+                        "paths": [],
+                        "x": position.x / scale,
+                        "y": position.y / scale
+                    }),
+                    tauri::DragDropEvent::Drop { paths, position } => serde_json::json!({
+                        "type": "drop",
+                        "windowLabel": label,
+                        "paths": paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                        "x": position.x / scale,
+                        "y": position.y / scale
+                    }),
+                    tauri::DragDropEvent::Leave => serde_json::json!({
+                        "type": "leave",
+                        "windowLabel": label,
+                        "paths": [],
+                        "x": -1.0,
+                        "y": -1.0
+                    }),
+                    _ => return,
+                };
+                let _ = window.emit("native:file-drop", payload);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             tool_invoke,
             win_show_main,

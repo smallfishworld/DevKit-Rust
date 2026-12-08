@@ -15,8 +15,27 @@ function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
+export interface NativeFileDropEvent {
+  type: 'enter' | 'over' | 'drop' | 'leave'
+  paths: string[]
+  x: number
+  y: number
+}
+
 const dragPathCache = new WeakMap<File, string>()
 let lastDroppedPaths: string[] = []
+let activeDragPaths: string[] = []
+const nativeDropListeners = new Set<(ev: NativeFileDropEvent) => void>()
+
+function emitNativeDrop(ev: NativeFileDropEvent): void {
+  for (const fn of nativeDropListeners) {
+    try {
+      fn(ev)
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 // 单例全局事件总线：启动时一次性挂载，避免每个面板挂载时异步 listen 竞态导致丢帧
 const eventListeners = new Map<string, Set<(payload: unknown) => void>>()
@@ -47,13 +66,27 @@ const writeChains = new Map<string, Promise<unknown>>()
 
 if (isTauriRuntime()) {
   ensureGlobalEventBus()
-  void getCurrentWindow()
-    .onDragDropEvent((event) => {
-      if (event.payload.type === 'drop') {
-        lastDroppedPaths = event.payload.paths ?? []
-      }
-    })
-    .catch(() => {})
+  const myLabel = getCurrentWindow().label
+  // 由 Rust 端 WindowEvent::DragDrop 统一按窗口 scale_factor 换算为逻辑像素后推送，覆盖主窗口与独立分窗
+  void listen<NativeFileDropEvent & { windowLabel?: string }>('native:file-drop', (event) => {
+    const payload = event.payload
+    if (!payload) return
+    if (payload.windowLabel && payload.windowLabel !== myLabel) return
+    if (payload.type === 'enter') {
+      activeDragPaths = payload.paths ?? []
+      emitNativeDrop({ ...payload, paths: activeDragPaths })
+    } else if (payload.type === 'over') {
+      emitNativeDrop({ ...payload, paths: activeDragPaths })
+    } else if (payload.type === 'drop') {
+      const paths = payload.paths ?? []
+      lastDroppedPaths = paths
+      activeDragPaths = []
+      emitNativeDrop({ ...payload, paths })
+    } else if (payload.type === 'leave') {
+      activeDragPaths = []
+      emitNativeDrop({ type: 'leave', paths: [], x: -1, y: -1 })
+    }
+  }).catch(() => {})
 }
 
 export const api = {
@@ -97,6 +130,13 @@ export const api = {
       return matched
     }
     return ''
+  },
+
+  onNativeFileDrop(listener: (ev: NativeFileDropEvent) => void): () => void {
+    nativeDropListeners.add(listener)
+    return () => {
+      nativeDropListeners.delete(listener)
+    }
   },
 
   on(

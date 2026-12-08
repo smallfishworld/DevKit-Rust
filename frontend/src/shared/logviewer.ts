@@ -62,9 +62,177 @@ export interface LogFilterRes {
 export interface LogRecentItem {
   path: string
   name: string
-  source: 'serial' | 'ssh'
+  source: 'serial' | 'ssh' | 'file'
   size: number
   mtimeMs: number
+}
+
+export type StyleSlotId = 1 | 2 | 3 | 4 | 5
+
+export interface StyleSlotDef {
+  id: StyleSlotId
+  color: string
+  bg: string
+  border: string
+}
+
+/** Notepad++ 风格 5 组高对比词级高亮槽位 */
+export const LOG_STYLE_SLOTS: readonly StyleSlotDef[] = [
+  { id: 1, color: '#7dd3fc', bg: 'rgba(56, 189, 248, 0.28)', border: 'rgba(56, 189, 248, 0.65)' },
+  { id: 2, color: '#86efac', bg: 'rgba(74, 222, 128, 0.28)', border: 'rgba(74, 222, 128, 0.65)' },
+  { id: 3, color: '#fde047', bg: 'rgba(250, 204, 21, 0.30)', border: 'rgba(250, 204, 21, 0.70)' },
+  { id: 4, color: '#d8b4fe', bg: 'rgba(192, 132, 252, 0.30)', border: 'rgba(192, 132, 252, 0.70)' },
+  { id: 5, color: '#fda4af', bg: 'rgba(251, 113, 133, 0.30)', border: 'rgba(251, 113, 133, 0.70)' }
+] as const
+
+export interface StyleTokenMark {
+  text: string
+  slot: StyleSlotId
+}
+
+export interface InlineHighlightMatcher {
+  re: RegExp
+  priority: number
+  className?: string
+  style?: Record<string, string>
+}
+
+export interface LogTextSegment {
+  text: string
+  className?: string
+  style?: Record<string, string>
+}
+
+export function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** 从统一搜索/过滤表达式提取需要内联高亮的正向词条正则列表 */
+export function buildSearchHighlightRegexes(
+  query: string,
+  isRegex: boolean,
+  caseSensitive: boolean,
+  wholeWord: boolean
+): RegExp[] {
+  const q = query.trim()
+  if (!q) return []
+  const flags = caseSensitive ? 'g' : 'gi'
+  if (isRegex) {
+    try {
+      const src = wholeWord ? `\\b(?:${q})\\b` : q
+      return [new RegExp(src, flags)]
+    } catch {
+      return []
+    }
+  }
+  const branches = splitOutsideQuotes(q, /\s+(?:OR|\|\||\|)\s+/i)
+  const terms: string[] = []
+  for (const branch of branches) {
+    const toks = tokenizeAndBranch(branch.trim())
+    let nextNeg = false
+    for (const tok of toks) {
+      const upper = tok.toUpperCase()
+      if (upper === 'AND' || tok === '&&') continue
+      if (upper === 'NOT' || tok === '!') {
+        nextNeg = !nextNeg
+        continue
+      }
+      let raw = tok
+      let neg = nextNeg
+      nextNeg = false
+      if (!raw.startsWith('"') && (raw.startsWith('!') || raw.startsWith('-')) && raw.length > 1) {
+        neg = !neg
+        raw = raw.slice(1)
+      }
+      if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+        raw = raw.slice(1, -1)
+      }
+      if (!neg && raw && !terms.includes(raw)) terms.push(raw)
+    }
+  }
+  const out: RegExp[] = []
+  for (const term of terms) {
+    try {
+      const esc = escapeRegexLiteral(term)
+      out.push(new RegExp(wholeWord ? `\\b${esc}\\b` : esc, flags))
+    } catch {
+      /* ignore */
+    }
+  }
+  return out
+}
+
+/** 将单行日志按优先级切分为非重叠的词级内联高亮片段（支持多样式同存） */
+export function tokenizeLogLine(text: string, matchers: InlineHighlightMatcher[]): LogTextSegment[] {
+  if (!text || matchers.length === 0) return [{ text }]
+  interface Span {
+    start: number
+    end: number
+    priority: number
+    className?: string
+    style?: Record<string, string>
+  }
+  const spans: Span[] = []
+  for (const m of matchers) {
+    m.re.lastIndex = 0
+    let hit: RegExpExecArray | null
+    let guard = 0
+    while ((hit = m.re.exec(text)) !== null && guard < 120) {
+      guard += 1
+      if (hit[0].length === 0) {
+        m.re.lastIndex += 1
+        continue
+      }
+      spans.push({
+        start: hit.index,
+        end: hit.index + hit[0].length,
+        priority: m.priority,
+        className: m.className,
+        style: m.style
+      })
+    }
+  }
+  if (spans.length === 0) return [{ text }]
+
+  // 优先级高者优先，同优先级靠前/更长者优先
+  spans.sort((a, b) => b.priority - a.priority || a.start - b.start || b.end - a.end)
+  const accepted: Span[] = []
+  for (const s of spans) {
+    let overlaps = false
+    for (const a of accepted) {
+      if (s.start < a.end && s.end > a.start) {
+        overlaps = true
+        break
+      }
+    }
+    if (!overlaps) accepted.push(s)
+  }
+  accepted.sort((a, b) => a.start - b.start)
+
+  const segments: LogTextSegment[] = []
+  let pos = 0
+  for (const s of accepted) {
+    if (s.start > pos) segments.push({ text: text.slice(pos, s.start) })
+    segments.push({ text: text.slice(s.start, s.end), className: s.className, style: s.style })
+    pos = s.end
+  }
+  if (pos < text.length) segments.push({ text: text.slice(pos) })
+  return segments
+}
+
+/** 未显式划词时，从行文本与字符位置提取光标下的标识符/词元 */
+export function extractWordAtOffset(line: string, offset: number): string {
+  if (!line || offset < 0 || offset > line.length) return ''
+  const isWord = (ch: string) => /[\w.\-:/@]/.test(ch)
+  let l = offset
+  let r = offset
+  if (l === line.length || !isWord(line[l])) {
+    if (l > 0 && isWord(line[l - 1])) l -= 1
+    else return ''
+  }
+  while (l > 0 && isWord(line[l - 1])) l -= 1
+  while (r < line.length && isWord(line[r])) r += 1
+  return line.slice(l, r).trim()
 }
 
 export interface HighlightRule {

@@ -167,7 +167,11 @@ impl ServiceRegistry {
         );
         services.insert(
             "logviewer".into(),
-            Arc::new(logviewer::LogViewerService::new(store.clone(), ui.clone())),
+            Arc::new(logviewer::LogViewerService::new(
+                sink.clone(),
+                store.clone(),
+                ui.clone(),
+            )),
         );
         services.insert(
             "net".into(),

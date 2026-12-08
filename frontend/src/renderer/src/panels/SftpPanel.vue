@@ -9,6 +9,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { usePanelMessage, usePanelMessageBox } from '@renderer/composables/panelOverlays'
+import { useNativeFileDrop } from '@renderer/composables/useNativeFileDrop'
 import {
   Delete,
   Document,
@@ -354,23 +355,45 @@ async function downloadSelected(): Promise<void> {
   await refreshLocal()
 }
 
-async function onDropRemote(e: DragEvent): Promise<void> {
-  if (!e.dataTransfer?.types.includes('Files')) return
-  e.preventDefault()
-  remoteDropOver.value = false
+const remotePaneRef = ref<HTMLElement | null>(null)
+
+async function uploadDroppedPaths(paths: string[]): Promise<void> {
+  if (!paths.length) return
   if (!connected.value) {
     ElMessage.info(t('sftp.connectFirst'))
     return
   }
-  for (const f of Array.from(e.dataTransfer.files)) {
+  for (const p of paths) {
     try {
-      const p = window.api.dragPath(f)
-      if (p) await call('transfer:upload', { localPath: p, remoteDir: remoteDir.value })
+      await call('transfer:upload', { localPath: p, remoteDir: remoteDir.value })
     } catch {
       /* ignore */
     }
   }
   await refreshRemote()
+}
+
+useNativeFileDrop(remotePaneRef, {
+  onOver: (over) => {
+    remoteDropOver.value = over
+  },
+  onDrop: (paths) => uploadDroppedPaths(paths)
+})
+
+async function onDropRemote(e: DragEvent): Promise<void> {
+  if (!e.dataTransfer?.types.includes('Files')) return
+  e.preventDefault()
+  remoteDropOver.value = false
+  const paths: string[] = []
+  for (const f of Array.from(e.dataTransfer.files)) {
+    try {
+      const p = window.api.dragPath(f)
+      if (p) paths.push(p)
+    } catch {
+      /* ignore */
+    }
+  }
+  await uploadDroppedPaths(paths)
 }
 
 function fmtDate(ms: number): string {
@@ -542,6 +565,7 @@ onBeforeUnmount(() => {
 
       <!-- 右栏：远端 SFTP 目录 -->
       <div
+        ref="remotePaneRef"
         class="sftp-pane"
         :class="{ 'drop-over': remoteDropOver }"
         @dragover.prevent="remoteDropOver = true"
