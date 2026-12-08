@@ -289,7 +289,7 @@ impl ToolService for PluginsService {
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             match action {
-                "snapshot" | "list" => {
+                "snapshot" | "list" | "status" | "instance:list" => {
                     let plugins = self.load_plugins().await;
                     let instances = self.load_instances().await;
                     let sources = self.store.get_section("pluginSources", json!([])).await;
@@ -700,6 +700,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bound["ok"], true);
+
+        let status_res = svc.invoke("serial-1", "status", Value::Null).await.unwrap();
+        assert_eq!(status_res["ok"], true);
+        assert_eq!(status_res["statuses"].as_array().unwrap().len(), 1);
+        let inst_res = svc
+            .invoke("serial-1", "instance:list", Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(inst_res["ok"], true);
+        assert_eq!(inst_res["instances"].as_array().unwrap().len(), 1);
 
         let sum = svc
             .invoke(

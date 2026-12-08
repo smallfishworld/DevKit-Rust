@@ -8,8 +8,37 @@ import {
 } from '../../../shared/theme'
 import { DEVKIT_TERMINAL_THEME, applyUiTheme, themeRegistry } from '../theme'
 
+const APPEARANCE_CACHE_KEY = 'devkit.appearance.v1'
+
+function readCachedAppearance(): AppearanceSettings {
+  const base: AppearanceSettings = { ...DEFAULT_APPEARANCE_SETTINGS }
+  try {
+    const raw = window.localStorage.getItem(APPEARANCE_CACHE_KEY)
+    if (!raw) return base
+    const parsed = JSON.parse(raw) as Partial<AppearanceSettings> | null
+    if (parsed?.followSystem === true) base.followSystem = true
+    if (parsed && typeof parsed.terminalTheme === 'string' && themeRegistry.getTerminal(parsed.terminalTheme)) {
+      base.terminalTheme = parsed.terminalTheme
+    }
+  } catch {
+    // 缓存损坏时回退默认主题
+  }
+  return base
+}
+
+function writeCachedAppearance(settings: AppearanceSettings): void {
+  try {
+    window.localStorage.setItem(APPEARANCE_CACHE_KEY, JSON.stringify({
+      followSystem: settings.followSystem,
+      terminalTheme: settings.terminalTheme
+    }))
+  } catch {
+    // 忽略受限环境写入失败
+  }
+}
+
 export const useAppearanceStore = defineStore('appearance', () => {
-  const settings = reactive<AppearanceSettings>({ ...DEFAULT_APPEARANCE_SETTINGS })
+  const settings = reactive<AppearanceSettings>(readCachedAppearance())
   const initialized = ref(false)
 
   const terminalThemes = themeRegistry.listTerminal()
@@ -29,9 +58,12 @@ export const useAppearanceStore = defineStore('appearance', () => {
     applyUiTheme(uiThemeFromTerminal(terminalTheme.value))
   }
 
+  // 启动首帧同步应用缓存的主题色，避免深浅色闪烁
+  applyCurrentUiTheme()
   watch(terminalTheme, applyCurrentUiTheme, { flush: 'sync' })
 
   async function persist(): Promise<void> {
+    writeCachedAppearance(settings)
     try {
       await window.api.invoke('settings', 'appearance:set', 'global', { ...settings })
     } catch (error) {
@@ -49,9 +81,11 @@ export const useAppearanceStore = defineStore('appearance', () => {
         'global'
       )) as Partial<AppearanceSettings> | null
       if (saved?.followSystem === true) settings.followSystem = true
+      else if (saved?.followSystem === false) settings.followSystem = false
       if (saved && typeof saved.terminalTheme === 'string' && themeRegistry.getTerminal(saved.terminalTheme)) {
         settings.terminalTheme = saved.terminalTheme
       }
+      writeCachedAppearance(settings)
     } catch (error) {
       console.warn('[appearance] 读取设置失败，使用默认主题:', error)
     }

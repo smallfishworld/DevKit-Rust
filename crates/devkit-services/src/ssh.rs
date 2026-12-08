@@ -1,10 +1,9 @@
 use crate::config_store::ConfigStore;
 use crate::term_history::{
-    append_log_line, create_session_log, pick_history_file, query_history_page, save_history_file,
+    create_session_log, pick_history_file, query_history_page, save_history_file, SessionLogWriter,
 };
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
-use devkit_core::logtext::clean_log_body;
 use russh::client::{self, Handle};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh::{ChannelMsg, Disconnect};
@@ -12,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
@@ -44,6 +43,7 @@ struct SshSession {
     tx: mpsc::UnboundedSender<SshCommand>,
     task: JoinHandle<()>,
     log_path: PathBuf,
+    log_writer: SessionLogWriter,
 }
 
 pub struct SshService {
@@ -214,8 +214,8 @@ impl SshService {
 
         let (log_path, raw_log_file) =
             create_session_log(&self.store.data_dir().join("ssh-logs"), "ssh", panel_id)?;
-        let log_file = Arc::new(StdMutex::new(raw_log_file));
-        let log_for_task = log_file.clone();
+        let log_writer = SessionLogWriter::spawn(raw_log_file);
+        let log_for_task = log_writer.clone();
 
         let (tx, mut rx) = mpsc::unbounded_channel::<SshCommand>();
         let sink = self.sink.clone();
@@ -269,16 +269,8 @@ impl SshService {
                         "txBytes": total_tx
                     }),
                 });
-                let clean = clean_log_body(&text);
-                if !clean.is_empty() {
-                    if let Ok(mut f) = log_for_task.lock() {
-                        for line in clean.lines() {
-                            if !line.trim().is_empty() {
-                                append_log_line(&mut f, line);
-                            }
-                        }
-                    }
-                }
+                // 异步投递后台日志线程，绝不在 Tokio worker 线程上执行正则清洗和同步文件写盘
+                log_for_task.push_terminal_chunk(text);
                 *last_emit = Instant::now();
                 *flush_armed = false;
             };
@@ -353,6 +345,7 @@ impl SshService {
                 tx,
                 task,
                 log_path,
+                log_writer,
             },
         );
 
@@ -434,7 +427,18 @@ impl ToolService for SshService {
                     let path = if selected {
                         self.picked_history.lock().await.get(panel_id).cloned()
                     } else {
-                        self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone())
+                        let target = self
+                            .sessions
+                            .lock()
+                            .await
+                            .get(panel_id)
+                            .map(|s| (s.log_path.clone(), s.log_writer.clone()));
+                        if let Some((p, writer)) = target {
+                            writer.flush_sync();
+                            Some(p)
+                        } else {
+                            None
+                        }
                     };
                     query_history_page(path.as_deref(), offset, query)
                 }
@@ -448,7 +452,16 @@ impl ToolService for SshService {
                     }
                 }
                 "history:save" | "log:mem-save" => {
-                    let path = self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone());
+                    let target = self
+                        .sessions
+                        .lock()
+                        .await
+                        .get(panel_id)
+                        .map(|s| (s.log_path.clone(), s.log_writer.clone()));
+                    let path = target.map(|(p, writer)| {
+                        writer.flush_sync();
+                        p
+                    });
                     save_history_file(self.ui.as_ref(), path.as_deref()).await
                 }
                 "pick-key" => {

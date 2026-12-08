@@ -1,13 +1,152 @@
 use crate::HostUiBridge;
 use anyhow::Result;
 use devkit_core::log_index::IndexedLogFile;
+use devkit_core::logtext::{clean_log_body, split_terminal_lines};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const PAGE_LIMIT: usize = 200;
 const SCAN_LIMIT: usize = 4000;
+const LOG_BUF_CAPACITY: usize = 64 * 1024;
+const LOG_DRAIN_BATCH: usize = 64;
+
+enum LogMsg {
+    SerialChunk { text: String, rx_ts: String },
+    TerminalChunk { text: String, ts_ms: u128 },
+    RawLine(String),
+    Flush(std_mpsc::SyncSender<()>),
+}
+
+/// 终端会话后台异步缓冲日志写入器：
+/// 将正则清洗、跨批断行拼接与磁盘写盘全部卸载到独立后台线程（64KB BufWriter），
+/// 使串口 / PTY / SSH 热路径零阻塞、零正则开销、零磁盘 syscall。
+#[derive(Clone)]
+pub struct SessionLogWriter {
+    tx: std_mpsc::Sender<LogMsg>,
+}
+
+fn format_host_ts() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let secs = millis / 1000;
+    let ms = millis % 1000;
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("[{h:02}:{m:02}:{s:02}.{ms:03}]")
+}
+
+impl SessionLogWriter {
+    pub fn spawn(file: File) -> Self {
+        let (tx, rx) = std_mpsc::channel::<LogMsg>();
+        std::thread::spawn(move || {
+            let mut writer = BufWriter::with_capacity(LOG_BUF_CAPACITY, file);
+            let mut serial_carry = String::new();
+
+            let handle_msg = |msg: LogMsg,
+                              writer: &mut BufWriter<File>,
+                              serial_carry: &mut String| {
+                match msg {
+                    LogMsg::SerialChunk { text, rx_ts } => {
+                        let clean = clean_log_body(&text);
+                        if !clean.is_empty() {
+                            let mut combined =
+                                String::with_capacity(serial_carry.len() + clean.len());
+                            combined.push_str(serial_carry);
+                            combined.push_str(&clean);
+                            let (lines, next_carry) = split_terminal_lines(&combined);
+                            *serial_carry = next_carry;
+                            for line in lines {
+                                let _ = writeln!(writer, "{rx_ts} {line}");
+                            }
+                        }
+                    }
+                    LogMsg::TerminalChunk { text, ts_ms } => {
+                        let clean = clean_log_body(&text);
+                        if !clean.is_empty() {
+                            for line in clean.lines() {
+                                if !line.trim().is_empty() {
+                                    let _ = writeln!(writer, "[{ts_ms}] {line}");
+                                }
+                            }
+                        }
+                    }
+                    LogMsg::RawLine(line) => {
+                        let _ = writeln!(writer, "{line}");
+                    }
+                    LogMsg::Flush(ack) => {
+                        let _ = writer.flush();
+                        let _ = ack.send(());
+                    }
+                }
+            };
+
+            while let Ok(first) = rx.recv() {
+                handle_msg(first, &mut writer, &mut serial_carry);
+                let mut drained = 0usize;
+                while drained < LOG_DRAIN_BATCH {
+                    match rx.try_recv() {
+                        Ok(next) => {
+                            handle_msg(next, &mut writer, &mut serial_carry);
+                            drained += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = writer.flush();
+            }
+
+            if !serial_carry.trim().is_empty() {
+                let _ = writeln!(writer, "{} {}", format_host_ts(), serial_carry);
+            }
+            let _ = writer.flush();
+        });
+        Self { tx }
+    }
+
+    pub fn push_serial_chunk(&self, text: String, rx_ts: String) {
+        if !text.is_empty() {
+            let _ = self.tx.send(LogMsg::SerialChunk { text, rx_ts });
+        }
+    }
+
+    pub fn push_terminal_chunk(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = self.tx.send(LogMsg::TerminalChunk { text, ts_ms });
+    }
+
+    pub fn push_raw_line(&self, line: String) {
+        let _ = self.tx.send(LogMsg::RawLine(line));
+    }
+
+    pub fn push_terminal_marker(&self, line: &str) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = self.tx.send(LogMsg::RawLine(format!("[{ts_ms}] {line}")));
+    }
+
+    /// 等待后台日志线程把当前已入队的所有内容落盘，保证历史查询/导出立即可见
+    pub fn flush_sync(&self) {
+        let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
+        if self.tx.send(LogMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
 
 pub fn create_session_log(log_dir: &Path, prefix: &str, panel_id: &str) -> Result<(PathBuf, File)> {
     fs::create_dir_all(log_dir)?;
@@ -150,6 +289,30 @@ mod tests {
         assert_eq!(filtered["rows"][0]["offset"], 1);
         assert_eq!(filtered["rows"][1]["offset"], 3);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_session_log_writer_buffers_and_flushes_cleanly() {
+        let dir = std::env::temp_dir().join(format!("devkit_async_log_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (path, file) = create_session_log(&dir, "ser", "p2").unwrap();
+        let writer = SessionLogWriter::spawn(file);
+
+        // 模拟跨批断行 + ANSI 转义序列 + 批量刷屏
+        writer.push_serial_chunk("\x1b[32mboot ".into(), "[10:00:00.001]".into());
+        writer.push_serial_chunk("ready\x1b[0m\r\nline2\r\n".into(), "[10:00:00.002]".into());
+        writer.push_raw_line("[10:00:00.003] [TX] ls".into());
+        writer.flush_sync();
+
+        let page = query_history_page(Some(&path), 0, "").unwrap();
+        assert_eq!(page["size"], 3);
+        let rows = page["rows"].as_array().unwrap();
+        assert!(rows[0]["text"].as_str().unwrap().contains("boot ready"));
+        assert!(rows[1]["text"].as_str().unwrap().contains("line2"));
+        assert!(rows[2]["text"].as_str().unwrap().contains("[TX] ls"));
+
+        drop(writer);
         let _ = fs::remove_dir_all(&dir);
     }
 }

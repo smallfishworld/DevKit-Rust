@@ -1,21 +1,28 @@
 use crate::config_store::ConfigStore;
-use crate::term_history::{pick_history_file, query_history_page, save_history_file};
+use crate::term_history::{
+    pick_history_file, query_history_page, save_history_file, SessionLogWriter,
+};
+#[cfg(windows)]
+use crate::win_serial::{open_win_overlapped, WinSerialControl};
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_core::codec::decode_bytes;
 use devkit_core::log_index::IndexedLogFile;
-use devkit_core::logtext::{clean_log_body, split_terminal_lines, tx_audit_line};
+use devkit_core::logtext::tx_audit_line;
 use devkit_core::terminal_stream::OutputWindow;
 use devkit_core::transfer::build_ymodem_header_block;
 use devkit_core::vtguard::VtGuard;
 use devkit_plugins::bridge::{SecretRedactor, StreamHub, Transport};
 use serde_json::{json, Value};
-use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
+use serialport::{DataBits, FlowControl, Parity, StopBits};
+#[cfg(not(windows))]
+use serialport::SerialPort;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
+#[cfg(not(windows))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,18 +33,122 @@ const OUTPUT_MAX_QUEUED: usize = 2 * 1024 * 1024;
 const SERIAL_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 const SERIAL_COALESCE_MAX_BYTES: usize = 32 * 1024;
 
+struct TxPacket {
+    bytes: Vec<u8>,
+    audit_line: Option<String>,
+    ack: Option<tokio::sync::oneshot::Sender<std::result::Result<(), String>>>,
+}
+
+#[derive(Clone)]
+enum PortControl {
+    #[cfg(windows)]
+    Win(WinSerialControl),
+    #[cfg(not(windows))]
+    Generic(Arc<StdMutex<Box<dyn SerialPort>>>),
+}
+
+impl PortControl {
+    fn cancel_io(&self) {
+        #[cfg(windows)]
+        {
+            let Self::Win(ctrl) = self;
+            ctrl.cancel_io();
+        }
+    }
+
+    fn read_signals(&self) -> (bool, bool, bool, bool) {
+        match self {
+            #[cfg(windows)]
+            Self::Win(ctrl) => {
+                let s = ctrl.read_signals();
+                (s.cts, s.dsr, s.dcd, s.ri)
+            }
+            #[cfg(not(windows))]
+            Self::Generic(port) => {
+                if let Ok(mut p) = port.lock() {
+                    (
+                        p.read_clear_to_send().unwrap_or(false),
+                        p.read_data_set_ready().unwrap_or(false),
+                        p.read_carrier_detect().unwrap_or(false),
+                        p.read_ring_indicator().unwrap_or(false),
+                    )
+                } else {
+                    (false, false, false, false)
+                }
+            }
+        }
+    }
+
+    fn set_dtr(&self, on: bool) -> Result<()> {
+        match self {
+            #[cfg(windows)]
+            Self::Win(ctrl) => ctrl.set_dtr(on),
+            #[cfg(not(windows))]
+            Self::Generic(port) => {
+                if let Ok(mut p) = port.lock() {
+                    p.write_data_terminal_ready(on)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn set_rts(&self, on: bool) -> Result<()> {
+        match self {
+            #[cfg(windows)]
+            Self::Win(ctrl) => ctrl.set_rts(on),
+            #[cfg(not(windows))]
+            Self::Generic(port) => {
+                if let Ok(mut p) = port.lock() {
+                    p.write_request_to_send(on)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 带瞬态超时/中断重试的串口写入辅助函数（避免高频刷屏偶发超时丢字）
+fn write_with_retry<F>(bytes: &[u8], mut write_once: F) -> std::io::Result<()>
+where
+    F: FnMut(&[u8]) -> std::io::Result<()>,
+{
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match write_once(bytes) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "serial write timed out")
+    }))
+}
+
 struct SerialSession {
-    port: Arc<StdMutex<Box<dyn SerialPort>>>,
+    tx_queue: std_mpsc::Sender<TxPacket>,
+    control: PortControl,
     stop_flag: Arc<AtomicBool>,
     transfer_cancel: Arc<AtomicBool>,
     encoding: Arc<StdMutex<String>>,
     output_window: Arc<StdMutex<OutputWindow>>,
     redactor: Arc<StdMutex<SecretRedactor>>,
     log_path: PathBuf,
-    log_file: Arc<StdMutex<fs::File>>,
+    log_writer: SessionLogWriter,
     connection_id: u64,
-    rx_bytes: Arc<std::sync::atomic::AtomicU64>,
-    tx_bytes: Arc<std::sync::atomic::AtomicU64>,
+    rx_bytes: Arc<AtomicU64>,
+    tx_bytes: Arc<AtomicU64>,
 }
 
 pub struct SerialService {
@@ -208,29 +319,6 @@ impl SerialService {
                 .to_string(),
         ));
 
-        let open_with_params = || {
-            serialport::new(&path, baud_rate)
-                .data_bits(data_bits)
-                .parity(parity)
-                .stop_bits(stop_bits)
-                .flow_control(flow)
-                .timeout(Duration::from_millis(50))
-                .open()
-        };
-
-        // CH340 驱动去毛刺适配：同波特率关闭后立刻重开可能触发 Windows SetCommState 错误 31。
-        // 先用不同波特率开关一次复位驱动内部状态，再按目标参数重试。
-        let port = match open_with_params() {
-            Ok(p) => p,
-            Err(first_err) if is_ch340_glitch_error(&first_err) => {
-                probe_reset_ch340(path.clone(), baud_rate).await;
-                open_with_params()?
-            }
-            Err(err) => return Err(err.into()),
-        };
-
-        let mut reader = port.try_clone()?;
-        let port = Arc::new(StdMutex::new(port));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let transfer_cancel = Arc::new(AtomicBool::new(false));
         let output_window = Arc::new(StdMutex::new(OutputWindow::new(
@@ -250,9 +338,134 @@ impl SerialService {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let log_path = log_dir.join(format!("auto-{safe_port}-{ts}.log"));
-        let log_file = Arc::new(StdMutex::new(
-            OpenOptions::new().create(true).append(true).open(&log_path)?,
-        ));
+        let raw_log_file = OpenOptions::new().create(true).append(true).open(&log_path)?;
+        let log_writer = SessionLogWriter::spawn(raw_log_file);
+
+        // 独立发送通道 + 专用 OS 写线程：保证按键 TX 严格按序且永不被 RX 读盘或 Tokio 锁阻塞
+        let (tx_queue, tx_rx) = std_mpsc::channel::<TxPacket>();
+        let (raw_tx, raw_rx) = std_mpsc::channel::<Result<Vec<u8>, String>>();
+        let stop_clone = stop_flag.clone();
+        let stop_tx_clone = stop_flag.clone();
+        let log_for_tx = log_writer.clone();
+
+        #[cfg(windows)]
+        let control = {
+            let open_win = || open_win_overlapped(&path, baud_rate, data_bits, parity, stop_bits, flow);
+            // CH340 驱动去毛刺适配：同波特率关闭后立刻重开可能触发 Windows SetCommState 错误 31
+            let (mut win_reader, mut win_writer, win_ctrl) = match open_win() {
+                Ok(parts) => parts,
+                Err(first_err) if is_ch340_glitch_message(&first_err.to_string()) => {
+                    probe_reset_ch340(path.clone(), baud_rate).await;
+                    open_win()?
+                }
+                Err(err) => return Err(err),
+            };
+
+            // 独立 OVERLAPPED 读线程：与写线程共享内核全双工通道，绝不阻塞 WriteFile
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while !stop_clone.load(Ordering::Relaxed) {
+                    match win_reader.read_chunk(&mut buf) {
+                        Ok(n) if n > 0 => {
+                            if raw_tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => {
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                let _ = raw_tx.send(Err(e.to_string()));
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+
+            // 独立 OVERLAPPED 写线程：立即写入硬件驱动 TX 缓冲，不调 FlushFileBuffers 避免卡顿
+            std::thread::spawn(move || {
+                while !stop_tx_clone.load(Ordering::Relaxed) {
+                    let Ok(pkt) = tx_rx.recv() else { break };
+                    let res = write_with_retry(&pkt.bytes, |b| win_writer.write_all_overlapped(b))
+                        .map_err(|e| e.to_string());
+                    if let Some(ack) = pkt.ack {
+                        let _ = ack.send(res);
+                    }
+                    // 审计日志在硬件写完后再记盘，避免磁盘写锁拖慢键盘发送
+                    if let Some(line) = pkt.audit_line {
+                        log_for_tx.push_raw_line(line);
+                    }
+                }
+            });
+
+            PortControl::Win(win_ctrl)
+        };
+
+        #[cfg(not(windows))]
+        let control = {
+            let open_with_params = || {
+                serialport::new(&path, baud_rate)
+                    .data_bits(data_bits)
+                    .parity(parity)
+                    .stop_bits(stop_bits)
+                    .flow_control(flow)
+                    .timeout(Duration::from_millis(50))
+                    .open()
+            };
+            let port = match open_with_params() {
+                Ok(p) => p,
+                Err(first_err) if is_ch340_glitch_error(&first_err) => {
+                    probe_reset_ch340(path.clone(), baud_rate).await;
+                    open_with_params()?
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let mut reader = port.try_clone()?;
+            let mut writer = port.try_clone()?;
+            let ctrl_port = Arc::new(StdMutex::new(port));
+
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while !stop_clone.load(Ordering::Relaxed) {
+                    match reader.read(&mut buf) {
+                        Ok(n) if n > 0 => {
+                            if raw_tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(e) => {
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                let _ = raw_tx.send(Err(e.to_string()));
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+
+            std::thread::spawn(move || {
+                while !stop_tx_clone.load(Ordering::Relaxed) {
+                    let Ok(pkt) = tx_rx.recv() else { break };
+                    let res = write_with_retry(&pkt.bytes, |b| writer.write_all(b))
+                        .map_err(|e| e.to_string());
+                    if let Some(ack) = pkt.ack {
+                        let _ = ack.send(res);
+                    }
+                    if let Some(line) = pkt.audit_line {
+                        log_for_tx.push_raw_line(line);
+                    }
+                }
+            });
+
+            PortControl::Generic(ctrl_port)
+        };
 
         let connection_id = self
             .stream_hub
@@ -276,48 +489,25 @@ impl SerialService {
             let _ = cleanup_expired_serial_logs(&log_dir, months, &active, SystemTime::now());
         }
 
-        let stop_clone = stop_flag.clone();
         let enc_clone = encoding.clone();
         let win_clone = output_window.clone();
         let red_clone = redactor.clone();
-        let log_clone = log_file.clone();
-        let rx_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let tx_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let log_clone = log_writer.clone();
+        let rx_bytes = Arc::new(AtomicU64::new(0));
+        let tx_bytes = Arc::new(AtomicU64::new(0));
         let rx_clone = rx_bytes.clone();
         let tx_clone = tx_bytes.clone();
         let sink = self.sink.clone();
         let pid = panel_id.to_string();
 
-        // 读线程只做纯串口读取，避免被合帧/日志写盘拖慢导致硬件 FIFO 溢出
-        let (raw_tx, raw_rx) = std_mpsc::channel::<Result<Vec<u8>, String>>();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while !stop_clone.load(Ordering::Relaxed) {
-                match reader.read(&mut buf) {
-                    Ok(n) if n > 0 => {
-                        if raw_tx.send(Ok(buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(e) => {
-                        let _ = raw_tx.send(Err(e.to_string()));
-                        break;
-                    }
-                }
-            }
-        });
-
-        // 前沿零延迟 + 16ms/32KB 批量合帧 + 跨批行拼接（消除落盘幻影空行）
+        // 前沿零延迟 + 16ms/32KB 批量合帧；日志正则清洗与落盘全部异步交给后台 BufWriter 线程
         std::thread::spawn(move || {
             let mut vt_guard = VtGuard::new();
             let mut pending: Vec<u8> = Vec::with_capacity(SERIAL_COALESCE_MAX_BYTES);
-            let mut log_carry = String::new();
             let mut last_emit = Instant::now() - SERIAL_COALESCE_WINDOW;
             let mut fatal_err: Option<String> = None;
 
-            let mut flush_pending = |pending: &mut Vec<u8>, log_carry: &mut String| {
+            let mut flush_pending = |pending: &mut Vec<u8>| {
                 if pending.is_empty() {
                     return;
                 }
@@ -337,7 +527,7 @@ impl SerialService {
                     .map(|mut r| r.redact_chunk(&decoded))
                     .unwrap_or(decoded);
 
-                // 先推渲染，再写磁盘归档，避免磁盘 I/O 拖慢终端刷新
+                // 先推渲染，再把原始安全文本异步投递给后台日志线程（RX 热路径零正则、零磁盘 syscall）
                 let guarded = vt_guard.push(&safe_text);
                 if !guarded.out.is_empty() {
                     let (frames, stats) = win_clone
@@ -364,22 +554,7 @@ impl SerialService {
                     }
                 }
 
-                // 跨批行拼接：仅对完整换行写入时间戳，消除跨批幻影空行与断行
-                let clean = clean_log_body(&safe_text);
-                if !clean.is_empty() {
-                    let mut combined = String::with_capacity(log_carry.len() + clean.len());
-                    combined.push_str(log_carry);
-                    combined.push_str(&clean);
-                    let (lines, next_carry) = split_terminal_lines(&combined);
-                    *log_carry = next_carry;
-                    if !lines.is_empty() {
-                        if let Ok(mut f) = log_clone.lock() {
-                            for line in lines {
-                                let _ = writeln!(f, "{rx_ts} {line}");
-                            }
-                        }
-                    }
-                }
+                log_clone.push_serial_chunk(safe_text, rx_ts);
             };
 
             loop {
@@ -416,7 +591,7 @@ impl SerialService {
                                 }
                             }
                         }
-                        flush_pending(&mut pending, &mut log_carry);
+                        flush_pending(&mut pending);
                         last_emit = Instant::now();
                         if fatal_err.is_some() {
                             break;
@@ -430,12 +605,7 @@ impl SerialService {
                 }
             }
 
-            flush_pending(&mut pending, &mut log_carry);
-            if !log_carry.trim().is_empty() {
-                if let Ok(mut f) = log_clone.lock() {
-                    let _ = writeln!(f, "{} {}", host_timestamp(), log_carry);
-                }
-            }
+            flush_pending(&mut pending);
             if let Some(err_msg) = fatal_err {
                 sink.emit(ToolEvent {
                     tool: "serial".into(),
@@ -449,14 +619,15 @@ impl SerialService {
         self.sessions.lock().await.insert(
             panel_id.to_string(),
             SerialSession {
-                port,
+                tx_queue,
+                control,
                 stop_flag,
                 transfer_cancel,
                 encoding,
                 output_window,
                 redactor,
                 log_path: log_path.clone(),
-                log_file,
+                log_writer,
                 connection_id,
                 rx_bytes,
                 tx_bytes,
@@ -479,6 +650,7 @@ impl SerialService {
             for (pid, s) in map.drain() {
                 s.stop_flag.store(true, Ordering::Relaxed);
                 s.transfer_cancel.store(true, Ordering::Relaxed);
+                s.control.cancel_io();
                 self.stream_hub
                     .lock()
                     .await
@@ -487,6 +659,7 @@ impl SerialService {
         } else if let Some(s) = map.remove(panel_id) {
             s.stop_flag.store(true, Ordering::Relaxed);
             s.transfer_cancel.store(true, Ordering::Relaxed);
+            s.control.cancel_io();
             self.stream_hub
                 .lock()
                 .await
@@ -544,14 +717,26 @@ impl ToolService for SerialService {
                         .get("secret")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let map = self.sessions.lock().await;
-                    let Some(s) = map.get(panel_id) else {
-                        return Err(anyhow!("串口未打开"));
+
+                    // 立即拷贝轻量句柄并释放 sessions 锁，绝不在 I/O 或日志写盘期间阻塞 output:ack/signals
+                    let (tx_queue, connection_id, redactor, rx_bytes, tx_bytes) = {
+                        let map = self.sessions.lock().await;
+                        let Some(s) = map.get(panel_id) else {
+                            return Err(anyhow!("串口未打开"));
+                        };
+                        (
+                            s.tx_queue.clone(),
+                            s.connection_id,
+                            s.redactor.clone(),
+                            s.rx_bytes.clone(),
+                            s.tx_bytes.clone(),
+                        )
                     };
+
                     self.stream_hub.lock().await.validate_write(
                         Transport::Serial,
                         panel_id,
-                        s.connection_id,
+                        connection_id,
                         payload.get("leaseId").and_then(Value::as_str),
                     )?;
                     let newline_suffix = match newline {
@@ -561,41 +746,59 @@ impl ToolService for SerialService {
                         "none" | "" => "",
                         other => other,
                     };
-                    let bytes: Vec<u8> = if mode.eq_ignore_ascii_case("hex") {
-                        devkit_core::hexutil::parse_hex(raw_text)
-                            .map_err(|e| anyhow!("HEX 发送内容无效: {e}"))?
-                    } else {
-                        let mut full = raw_text.to_string();
-                        if !newline_suffix.is_empty() && !full.ends_with(newline_suffix) {
-                            full.push_str(newline_suffix);
-                        }
-                        if is_secret {
-                            if let Ok(mut r) = s.redactor.lock() {
-                                r.register_secret(raw_text.trim_end_matches(&['\r', '\n'][..]));
+                    let (bytes, audit_line): (Vec<u8>, Option<String>) =
+                        if mode.eq_ignore_ascii_case("hex") {
+                            let parsed = devkit_core::hexutil::parse_hex(raw_text)
+                                .map_err(|e| anyhow!("HEX 发送内容无效: {e}"))?;
+                            (
+                                parsed,
+                                Some(format!("{} [TX HEX] {}", host_timestamp(), raw_text.trim())),
+                            )
+                        } else {
+                            let mut full = raw_text.to_string();
+                            if !newline_suffix.is_empty() && !full.ends_with(newline_suffix) {
+                                full.push_str(newline_suffix);
                             }
-                        } else if let Ok(mut f) = s.log_file.lock() {
-                            let _ = writeln!(f, "{} [TX] {}", host_timestamp(), tx_audit_line(&full));
-                        }
-                        full.into_bytes()
-                    };
-                    if mode.eq_ignore_ascii_case("hex") {
-                        if let Ok(mut f) = s.log_file.lock() {
-                            let _ = writeln!(f, "{} [TX HEX] {}", host_timestamp(), raw_text.trim());
-                        }
+                            let audit = if is_secret {
+                                if let Ok(mut r) = redactor.lock() {
+                                    r.register_secret(raw_text.trim_end_matches(&['\r', '\n'][..]));
+                                }
+                                None
+                            } else {
+                                Some(format!(
+                                    "{} [TX] {}",
+                                    host_timestamp(),
+                                    tx_audit_line(&full)
+                                ))
+                            };
+                            (full.into_bytes(), audit)
+                        };
+
+                    let byte_len = bytes.len();
+                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    tx_queue
+                        .send(TxPacket {
+                            bytes,
+                            audit_line,
+                            ack: Some(ack_tx),
+                        })
+                        .map_err(|_| anyhow!("串口发送通道已关闭"))?;
+                    match ack_rx.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return Err(anyhow!("串口写入失败: {e}")),
+                        Err(_) => return Err(anyhow!("串口发送线程已退出")),
                     }
-                    if let Ok(mut p) = s.port.lock() {
-                        p.write_all(&bytes)?;
-                        p.flush()?;
-                    }
-                    let total_tx = s.tx_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
-                    let total_rx = s.rx_bytes.load(Ordering::Relaxed);
+
+                    let total_tx = tx_bytes.fetch_add(byte_len as u64, Ordering::Relaxed)
+                        + byte_len as u64;
+                    let total_rx = rx_bytes.load(Ordering::Relaxed);
                     self.sink.emit(ToolEvent {
                         tool: "serial".into(),
                         panel_id: panel_id.to_string(),
                         event_type: "tx".into(),
                         payload: json!({ "rxBytes": total_rx, "txBytes": total_tx }),
                     });
-                    Ok(json!({ "ok": true, "bytes": bytes.len(), "txBytes": total_tx }))
+                    Ok(json!({ "ok": true, "bytes": byte_len, "txBytes": total_tx }))
                 }
                 "output:ack" => {
                     let seq = payload
@@ -603,25 +806,30 @@ impl ToolService for SerialService {
                         .or_else(|| payload.get("sequence").and_then(Value::as_u64))
                         .or_else(|| payload.get("seq").and_then(Value::as_u64))
                         .unwrap_or(0);
-                    let map = self.sessions.lock().await;
-                    if let Some(s) = map.get(panel_id) {
-                        if let Ok(mut w) = s.output_window.lock() {
-                            let frames = w.ack(seq);
-                            let stats = w.stats();
-                            for frame in frames {
-                                self.sink.emit(ToolEvent {
-                                    tool: "serial".into(),
-                                    panel_id: panel_id.to_string(),
-                                    event_type: "data".into(),
-                                    payload: json!({
-                                        "generation": format!("ser-{}", s.connection_id),
-                                        "sequence": frame.seq,
-                                        "seq": frame.seq,
-                                        "text": frame.text,
-                                        "flow": stats
-                                    }),
-                                });
-                            }
+                    let pending_emit = {
+                        let map = self.sessions.lock().await;
+                        map.get(panel_id).and_then(|s| {
+                            s.output_window.lock().ok().map(|mut w| {
+                                let frames = w.ack(seq);
+                                let stats = w.stats();
+                                (s.connection_id, frames, stats)
+                            })
+                        })
+                    };
+                    if let Some((conn_id, frames, stats)) = pending_emit {
+                        for frame in frames {
+                            self.sink.emit(ToolEvent {
+                                tool: "serial".into(),
+                                panel_id: panel_id.to_string(),
+                                event_type: "data".into(),
+                                payload: json!({
+                                    "generation": format!("ser-{conn_id}"),
+                                    "sequence": frame.seq,
+                                    "seq": frame.seq,
+                                    "text": frame.text,
+                                    "flow": stats
+                                }),
+                            });
                         }
                     }
                     Ok(json!({ "ok": true }))
@@ -633,9 +841,8 @@ impl ToolService for SerialService {
                             if let Ok(mut w) = s.output_window.lock() {
                                 w.clear();
                             }
-                            if let Ok(mut f) = s.log_file.lock() {
-                                let _ = writeln!(f, "{} [CLEAR]", host_timestamp());
-                            }
+                            s.log_writer
+                                .push_raw_line(format!("{} [CLEAR]", host_timestamp()));
                         }
                     }
                     self.sink.emit(ToolEvent {
@@ -654,9 +861,14 @@ impl ToolService for SerialService {
                     if !truncated {
                         return Ok(Value::Bool(false));
                     }
-                    let map = self.sessions.lock().await;
-                    if let Some(s) = map.get(panel_id) {
-                        if let Ok(idx) = IndexedLogFile::open(&s.log_path, "utf8") {
+                    let target = {
+                        let map = self.sessions.lock().await;
+                        map.get(panel_id)
+                            .map(|s| (s.log_path.clone(), s.log_writer.clone()))
+                    };
+                    if let Some((log_path, writer)) = target {
+                        writer.flush_sync();
+                        if let Ok(idx) = IndexedLogFile::open(&log_path, "utf8") {
                             return Ok(Value::Bool(idx.total_lines() > 0));
                         }
                     }
@@ -669,7 +881,18 @@ impl ToolService for SerialService {
                     let path = if selected {
                         self.picked_history.lock().await.get(panel_id).cloned()
                     } else {
-                        self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone())
+                        let target = self
+                            .sessions
+                            .lock()
+                            .await
+                            .get(panel_id)
+                            .map(|s| (s.log_path.clone(), s.log_writer.clone()));
+                        if let Some((p, writer)) = target {
+                            writer.flush_sync();
+                            Some(p)
+                        } else {
+                            None
+                        }
                     };
                     query_history_page(path.as_deref(), offset, query)
                 }
@@ -683,7 +906,16 @@ impl ToolService for SerialService {
                     }
                 }
                 "history:save" => {
-                    let path = self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone());
+                    let target = self
+                        .sessions
+                        .lock()
+                        .await
+                        .get(panel_id)
+                        .map(|s| (s.log_path.clone(), s.log_writer.clone()));
+                    let path = target.map(|(p, writer)| {
+                        writer.flush_sync();
+                        p
+                    });
                     save_history_file(self.ui.as_ref(), path.as_deref()).await
                 }
                 "history:tail" => {
@@ -692,9 +924,14 @@ impl ToolService for SerialService {
                         .or_else(|| payload.get("count"))
                         .and_then(Value::as_u64)
                         .unwrap_or(200) as usize;
-                    let map = self.sessions.lock().await;
-                    if let Some(s) = map.get(panel_id) {
-                        if let Ok(idx) = IndexedLogFile::open(&s.log_path, "utf8") {
+                    let target = {
+                        let map = self.sessions.lock().await;
+                        map.get(panel_id)
+                            .map(|s| (s.log_path.clone(), s.log_writer.clone()))
+                    };
+                    if let Some((log_path, writer)) = target {
+                        writer.flush_sync();
+                        if let Ok(idx) = IndexedLogFile::open(&log_path, "utf8") {
                             let total = idx.total_lines();
                             let before = payload
                                 .get("before")
@@ -779,14 +1016,26 @@ impl ToolService for SerialService {
                         .and_then(|n| n.to_str())
                         .unwrap_or("firmware.bin");
                     let header_frame = build_ymodem_header_block(filename, meta.len());
-                    let map = self.sessions.lock().await;
-                    let Some(s) = map.get(panel_id) else {
-                        return Err(anyhow!("串口未打开"));
+                    let (tx_queue, transfer_cancel) = {
+                        let map = self.sessions.lock().await;
+                        let Some(s) = map.get(panel_id) else {
+                            return Err(anyhow!("串口未打开"));
+                        };
+                        (s.tx_queue.clone(), s.transfer_cancel.clone())
                     };
-                    s.transfer_cancel.store(false, Ordering::Relaxed);
-                    if let Ok(mut p) = s.port.lock() {
-                        p.write_all(&header_frame)?;
-                        p.flush()?;
+                    transfer_cancel.store(false, Ordering::Relaxed);
+                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    tx_queue
+                        .send(TxPacket {
+                            bytes: header_frame,
+                            audit_line: None,
+                            ack: Some(ack_tx),
+                        })
+                        .map_err(|_| anyhow!("串口发送通道已关闭"))?;
+                    match ack_rx.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return Err(anyhow!("YMODEM 帧写入失败: {e}")),
+                        Err(_) => return Err(anyhow!("串口发送线程已退出")),
                     }
                     Ok(json!({ "ok": true, "filename": filename, "bytes": meta.len() }))
                 }
@@ -798,13 +1047,15 @@ impl ToolService for SerialService {
                     Ok(json!({ "ok": true }))
                 }
                 "log:mem-save" => {
-                    let src_path = {
+                    let target = {
                         let map = self.sessions.lock().await;
-                        map.get(panel_id).map(|s| s.log_path.clone())
+                        map.get(panel_id)
+                            .map(|s| (s.log_path.clone(), s.log_writer.clone()))
                     };
-                    let Some(src) = src_path else {
+                    let Some((src, writer)) = target else {
                         return Ok(json!({ "ok": false, "error": "当前无活动串口日志" }));
                     };
+                    writer.flush_sync();
                     if let Some(dir) = self.ui.pick_directory("选择导出串口日志目录").await {
                         let fname = src
                             .file_name()
@@ -822,44 +1073,48 @@ impl ToolService for SerialService {
                     if let Some(text) = payload.get("text").and_then(Value::as_str) {
                         let map = self.sessions.lock().await;
                         if let Some(s) = map.get(panel_id) {
-                            if let Ok(mut f) = s.log_file.lock() {
-                                let _ = writeln!(f, "{} {text}", host_timestamp());
-                            }
+                            s.log_writer
+                                .push_raw_line(format!("{} {text}", host_timestamp()));
                         }
                     }
                     Ok(json!({ "ok": true }))
                 }
                 "signals" => {
-                    let map = self.sessions.lock().await;
-                    if let Some(s) = map.get(panel_id) {
-                        if let Ok(mut p) = s.port.lock() {
-                            return Ok(json!({
-                                "cts": p.read_clear_to_send().unwrap_or(false),
-                                "dsr": p.read_data_set_ready().unwrap_or(false),
-                                "dcd": p.read_carrier_detect().unwrap_or(false),
-                                "ri": p.read_ring_indicator().unwrap_or(false)
-                            }));
-                        }
+                    let ctrl = {
+                        let map = self.sessions.lock().await;
+                        map.get(panel_id).map(|s| s.control.clone())
+                    };
+                    if let Some(c) = ctrl {
+                        let (cts, dsr, dcd, ri) = c.read_signals();
+                        return Ok(json!({
+                            "ok": true,
+                            "cts": cts,
+                            "dsr": dsr,
+                            "dcd": dcd,
+                            "ri": ri
+                        }));
                     }
-                    Ok(json!({ "cts": false, "dsr": false, "dcd": false, "ri": false }))
+                    Ok(json!({ "ok": false, "cts": false, "dsr": false, "dcd": false, "ri": false }))
                 }
                 "dtr" => {
                     let on = payload.get("on").and_then(Value::as_bool).unwrap_or(false);
-                    let map = self.sessions.lock().await;
-                    if let Some(s) = map.get(panel_id) {
-                        if let Ok(mut p) = s.port.lock() {
-                            p.write_data_terminal_ready(on)?;
-                        }
+                    let ctrl = {
+                        let map = self.sessions.lock().await;
+                        map.get(panel_id).map(|s| s.control.clone())
+                    };
+                    if let Some(c) = ctrl {
+                        c.set_dtr(on)?;
                     }
                     Ok(json!({ "ok": true, "on": on }))
                 }
                 "rts" => {
                     let on = payload.get("on").and_then(Value::as_bool).unwrap_or(false);
-                    let map = self.sessions.lock().await;
-                    if let Some(s) = map.get(panel_id) {
-                        if let Ok(mut p) = s.port.lock() {
-                            p.write_request_to_send(on)?;
-                        }
+                    let ctrl = {
+                        let map = self.sessions.lock().await;
+                        map.get(panel_id).map(|s| s.control.clone())
+                    };
+                    if let Some(c) = ctrl {
+                        c.set_rts(on)?;
                     }
                     Ok(json!({ "ok": true, "on": on }))
                 }
@@ -876,14 +1131,19 @@ impl ToolService for SerialService {
     }
 }
 
-fn is_ch340_glitch_error(err: &serialport::Error) -> bool {
-    let lower = err.description.to_lowercase();
+fn is_ch340_glitch_message(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
     lower.contains("setcommstate")
         || lower.contains("os error 31")
         || lower.contains("error 31")
         || lower.contains("错误 31")
         || lower.contains("not functioning")
         || lower.contains("没有发挥作用")
+}
+
+#[cfg(any(not(windows), test))]
+fn is_ch340_glitch_error(err: &serialport::Error) -> bool {
+    is_ch340_glitch_message(&err.description)
 }
 
 /// CH340 驱动复位探测：用一个与目标不同的波特率打开后立即关闭（尽力而为，2 秒兜底）
@@ -957,5 +1217,25 @@ mod tests {
         assert!(manual_export.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retries_transient_serial_write_timeout_without_dropping_bytes() {
+        let mut attempts = 0usize;
+        let mut written = Vec::new();
+        let res = write_with_retry(b"ls\r", |chunk| {
+            attempts += 1;
+            if attempts < 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "transient busy",
+                ));
+            }
+            written.extend_from_slice(chunk);
+            Ok(())
+        });
+        assert!(res.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(written, b"ls\r");
     }
 }

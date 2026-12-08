@@ -99,8 +99,8 @@ async function pluginApi<T>(action: string, payload?: unknown): Promise<T> {
 }
 async function refreshPluginStatus(): Promise<void> {
   try {
-    const result = await pluginApi<{ statuses: PluginRuntimeStatus[] }>('status')
-    pluginStatuses.value = result.statuses
+    const result = await pluginApi<{ statuses?: PluginRuntimeStatus[] }>('status')
+    pluginStatuses.value = Array.isArray(result.statuses) ? result.statuses : []
   } catch { /* Plugin manager displays detailed loading failures when opened. */ }
 }
 async function getPluginActions(): Promise<{ actions: PluginMacroAction[]; error?: string }> {

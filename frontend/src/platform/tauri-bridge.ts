@@ -123,6 +123,9 @@ export const api = {
   },
 
   win: {
+    showMain(): void {
+      if (isTauriRuntime()) void invoke('win_show_main').catch(() => {})
+    },
     minimize(): void {
       if (isTauriRuntime()) void getCurrentWindow().minimize()
     },

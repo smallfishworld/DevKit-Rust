@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, watchEffect } from 'vue'
+import { computed, defineAsyncComponent, markRaw, onMounted, onUnmounted, ref, shallowRef, watchEffect } from 'vue'
 import { Brush, Download, Refresh } from '@element-plus/icons-vue'
 import brandMark from '../../../resources/branding/mark.svg'
 import { PLUGIN_CATALOG_PANEL, useDevicePlugins } from '@renderer/stores/devicePlugins'
@@ -16,9 +16,9 @@ import WorkbenchBody from './components/WorkbenchBody.vue'
 import WorkbenchPanel from './components/WorkbenchPanel.vue'
 import { useDetachedTabs } from './composables/useDetachedTabs'
 import HomePanel from './components/HomePanel.vue'
-import ExtensionCenter from './components/ExtensionCenter.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import AppUpdateDialog from './components/AppUpdateDialog.vue'
+const ExtensionCenter = markRaw(defineAsyncComponent(() => import('./components/ExtensionCenter.vue')))
 import type { WinInfo } from '../../shared/types'
 import { useI18n } from 'vue-i18n'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
@@ -194,7 +194,6 @@ const winClose = (): void => window.api.win.close()
 onMounted(() => {
   const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
   if (favicon) favicon.href = brandMark
-  void appearance.init()
   pluginSubscriptions = [
     window.api.on('plugins', PLUGIN_CATALOG_PANEL, 'changed', schedulePluginRefresh),
     window.api.on('plugins', PLUGIN_CATALOG_PANEL, 'status', (payload) => {
@@ -204,9 +203,13 @@ onMounted(() => {
       devicePlugins.appendLog(payload as PluginLogEntry)
     })
   ]
-  void devicePlugins.refresh()
-  window.api.win.info().then((i) => (winInfo.value = i)).catch(() => {})
   window.api.win.onMaxChange((m) => (maximized.value = m))
+  // 首帧绘制后再触发插件目录扫描与后台配置对齐，避免阻塞首屏渲染
+  setTimeout(() => {
+    void appearance.init()
+    void devicePlugins.refresh()
+    window.api.win.info().then((i) => (winInfo.value = i)).catch(() => {})
+  }, 0)
 })
 </script>
 

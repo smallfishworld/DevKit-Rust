@@ -1,16 +1,14 @@
 use crate::config_store::ConfigStore;
 use crate::term_history::{
-    append_log_line, create_session_log, pick_history_file, query_history_page, save_history_file,
+    create_session_log, pick_history_file, query_history_page, save_history_file, SessionLogWriter,
 };
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
-use devkit_core::logtext::clean_log_body;
 use devkit_core::terminal_stream::OutputWindow;
 use devkit_core::vtguard::VtGuard;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +26,7 @@ struct PtySession {
     generation: String,
     output_window: Arc<StdMutex<OutputWindow>>,
     log_path: PathBuf,
-    log_file: Arc<StdMutex<File>>,
+    log_writer: SessionLogWriter,
 }
 
 static GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -191,8 +189,8 @@ impl LocalTerminalService {
 
         let (log_path, raw_log_file) =
             create_session_log(&self.store.data_dir().join("terminal-logs"), "pty", panel_id)?;
-        let log_file = Arc::new(StdMutex::new(raw_log_file));
-        let log_for_thread = log_file.clone();
+        let log_writer = SessionLogWriter::spawn(raw_log_file);
+        let log_for_thread = log_writer.clone();
 
         let sink = self.sink.clone();
         let pid = panel_id.to_string();
@@ -264,17 +262,8 @@ impl LocalTerminalService {
                         });
                     }
                 }
-                // 先推渲染再写磁盘日志，避免磁盘 I/O 拖慢终端刷新
-                let clean = clean_log_body(&raw);
-                if !clean.is_empty() {
-                    if let Ok(mut f) = log_for_thread.lock() {
-                        for line in clean.lines() {
-                            if !line.trim().is_empty() {
-                                append_log_line(&mut f, line);
-                            }
-                        }
-                    }
-                }
+                // 先推渲染，再将原始日志异步投递给后台 BufWriter 线程，热路径零正则/零磁盘 I/O
+                log_for_thread.push_terminal_chunk(raw);
             };
 
             loop {
@@ -360,7 +349,7 @@ impl LocalTerminalService {
             generation,
             output_window,
             log_path,
-            log_file,
+            log_writer,
         };
         self.sessions.lock().await.insert(panel_id.to_string(), session);
 
@@ -439,21 +428,27 @@ impl ToolService for LocalTerminalService {
                         .or_else(|| payload.get("sequence").and_then(Value::as_u64))
                         .or_else(|| payload.get("seq").and_then(Value::as_u64))
                         .unwrap_or(0);
-                    let map = self.sessions.lock().await;
-                    if let Some(s) = map.get(panel_id) {
-                        if let Ok(mut w) = s.output_window.lock() {
-                            for frame in w.ack(seq) {
-                                self.sink.emit(ToolEvent {
-                                    tool: "local-terminal".into(),
-                                    panel_id: panel_id.to_string(),
-                                    event_type: "data".into(),
-                                    payload: json!({
-                                        "generation": s.generation,
-                                        "sequence": frame.seq,
-                                        "text": frame.text
-                                    }),
-                                });
-                            }
+                    let pending_emit = {
+                        let map = self.sessions.lock().await;
+                        map.get(panel_id).and_then(|s| {
+                            s.output_window
+                                .lock()
+                                .ok()
+                                .map(|mut w| (s.generation.clone(), w.ack(seq)))
+                        })
+                    };
+                    if let Some((generation, frames)) = pending_emit {
+                        for frame in frames {
+                            self.sink.emit(ToolEvent {
+                                tool: "local-terminal".into(),
+                                panel_id: panel_id.to_string(),
+                                event_type: "data".into(),
+                                payload: json!({
+                                    "generation": generation,
+                                    "sequence": frame.seq,
+                                    "text": frame.text
+                                }),
+                            });
                         }
                     }
                     Ok(json!({ "ok": true }))
@@ -483,9 +478,7 @@ impl ToolService for LocalTerminalService {
                             if let Ok(mut w) = s.output_window.lock() {
                                 w.clear();
                             }
-                            if let Ok(mut f) = s.log_file.lock() {
-                                append_log_line(&mut f, "[CLEAR]");
-                            }
+                            s.log_writer.push_terminal_marker("[CLEAR]");
                         }
                     }
                     self.sink.emit(ToolEvent {
@@ -503,7 +496,18 @@ impl ToolService for LocalTerminalService {
                     let path = if selected {
                         self.picked_history.lock().await.get(panel_id).cloned()
                     } else {
-                        self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone())
+                        let target = self
+                            .sessions
+                            .lock()
+                            .await
+                            .get(panel_id)
+                            .map(|s| (s.log_path.clone(), s.log_writer.clone()));
+                        if let Some((p, writer)) = target {
+                            writer.flush_sync();
+                            Some(p)
+                        } else {
+                            None
+                        }
                     };
                     query_history_page(path.as_deref(), offset, query)
                 }
@@ -517,7 +521,16 @@ impl ToolService for LocalTerminalService {
                     }
                 }
                 "history:save" => {
-                    let path = self.sessions.lock().await.get(panel_id).map(|s| s.log_path.clone());
+                    let target = self
+                        .sessions
+                        .lock()
+                        .await
+                        .get(panel_id)
+                        .map(|s| (s.log_path.clone(), s.log_writer.clone()));
+                    let path = target.map(|(p, writer)| {
+                        writer.flush_sync();
+                        p
+                    });
                     save_history_file(self.ui.as_ref(), path.as_deref()).await
                 }
                 "cwd:pick" => {

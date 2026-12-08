@@ -14,6 +14,8 @@ pub mod term_history;
 pub mod tftp;
 pub mod updates_service;
 pub mod win_native;
+#[cfg(windows)]
+pub mod win_serial;
 
 use anyhow::{anyhow, Result};
 use devkit_plugins::bridge::StreamHub;

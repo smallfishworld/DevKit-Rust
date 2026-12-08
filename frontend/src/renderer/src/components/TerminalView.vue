@@ -161,6 +161,8 @@ onMounted(() => {
     cursorBlink: true,
     convertEol: true, // 兼容只发 \n 的裸设备；\r\n 设备不受影响
     scrollback: 200_000,
+    fastScrollSensitivity: 5,
+    smoothScrollDuration: 0,
     // addon-search 的结果高亮依赖 registerDecoration（proposed API）
     allowProposedApi: true,
     theme: toXtermTheme(appearance.terminalTheme)

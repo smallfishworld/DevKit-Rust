@@ -126,6 +126,16 @@ async fn tool_invoke(
 }
 
 #[tauri::command]
+fn win_show_main(app: AppHandle) -> bool {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return true;
+    }
+    false
+}
+
+#[tauri::command]
 fn win_info() -> WinInfo {
     let (platform, webview) = if cfg!(target_os = "windows") {
         ("win32", "WebView2")
@@ -356,10 +366,22 @@ pub fn run() {
                 registry,
                 auth_host,
             });
+            // 安全兜底：若前端首帧未在 4s 内回调 win_show_main，仍自动显示主窗口避免不可见
+            let fallback_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(4000));
+                if let Some(win) = fallback_handle.get_webview_window("main") {
+                    if !win.is_visible().unwrap_or(true) {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             tool_invoke,
+            win_show_main,
             win_info,
             win_clipboard_read,
             win_clipboard_write,
