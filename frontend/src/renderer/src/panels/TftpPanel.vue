@@ -33,7 +33,16 @@ watch(
   { immediate: true }
 )
 
+let dirPickedUnsub: (() => void) | null = null
+
 onMounted(async () => {
+  dirPickedUnsub = window.api.on('tftp', props.panelId, 'dir-picked', (payload) => {
+    const picked = (payload as { root?: string })?.root
+    if (picked) {
+      root.value = picked
+      persistConfig()
+    }
+  })
   // 读取上次使用的端口/根目录/绑定 IP（无保存记录时服务端返回默认值）
   const res = (await window.api.invoke('tftp', 'config:get', props.panelId)) as {
     port: number
@@ -104,10 +113,6 @@ async function startServer(): Promise<void> {
     }),
     window.api.on('tftp', props.panelId, 'transfer', (payload) => {
       upsertTransfer(payload as TransferInfo)
-    }),
-    window.api.on('tftp', props.panelId, 'dir-picked', (payload) => {
-      root.value = (payload as { root: string }).root
-      persistConfig()
     })
   ]
   const res = (await window.api.invoke('tftp', 'start', props.panelId, {
@@ -132,8 +137,17 @@ async function stopServer(): Promise<void> {
   ElMessage.info(t('tftp.stoppedMsg'))
 }
 
-function pickDir(): void {
-  void window.api.invoke('tftp', 'pick-dir', props.panelId)
+async function pickDir(): Promise<void> {
+  const res = (await window.api.invoke('tftp', 'pick-dir', props.panelId)) as {
+    ok?: boolean
+    root?: string
+    dir?: string
+  } | null
+  const picked = res?.root ?? res?.dir
+  if (res?.ok && picked && picked !== root.value) {
+    root.value = picked
+    persistConfig()
+  }
 }
 
 function openDir(): void {
@@ -146,6 +160,8 @@ function copyIp(text: string): void {
 }
 
 onUnmounted(() => {
+  dirPickedUnsub?.()
+  dirPickedUnsub = null
   unsubList.forEach((u) => u())
   window.api.invoke('tftp', 'dispose', props.panelId).catch(() => {})
 })

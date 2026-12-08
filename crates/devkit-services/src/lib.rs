@@ -4,6 +4,7 @@ pub mod config_store;
 pub mod local_terminal;
 pub mod logviewer;
 pub mod net;
+pub mod net_ifaces;
 pub mod plugins_service;
 pub mod serial;
 pub mod settings;
@@ -180,7 +181,10 @@ impl ServiceRegistry {
             "tftp".into(),
             Arc::new(tftp::TftpService::new(sink.clone(), store.clone(), ui.clone())),
         );
-        services.insert("bridge".into(), Arc::new(bridge::BridgeService::new(store.clone())));
+        services.insert(
+            "bridge".into(),
+            Arc::new(bridge::BridgeService::new(sink.clone(), store.clone())),
+        );
         services.insert(
             "ssh".into(),
             Arc::new(ssh::SshService::new(
@@ -200,11 +204,18 @@ impl ServiceRegistry {
         );
         #[cfg(windows)]
         {
-            services.insert("input".into(), Arc::new(win_native::InputService));
+            services.insert(
+                "input".into(),
+                Arc::new(win_native::InputService::new(sink.clone())),
+            );
             services.insert("color".into(), Arc::new(win_native::ColorService));
             services.insert(
                 "macro".into(),
-                Arc::new(win_native::MacroService::new(sink.clone(), store.clone())),
+                Arc::new(win_native::MacroService::new(
+                    sink.clone(),
+                    store.clone(),
+                    ui.clone(),
+                )),
             );
         }
         services.insert(

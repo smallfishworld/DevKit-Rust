@@ -10,6 +10,7 @@ devkit-core = { path = "../devkit-core" }
 devkit-plugins = { path = "../devkit-plugins" }
 devkit-updater = { path = "../devkit-updater" }
 dirs.workspace = true
+if-addrs.workspace = true
 portable-pty.workspace = true
 regex.workspace = true
 reqwest.workspace = true

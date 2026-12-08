@@ -337,11 +337,10 @@ impl ToolService for TftpService {
                     self.store.set_section("tftp", payload.clone()).await?;
                     Ok(json!({ "ok": true }))
                 }
-                "list-ips" => Ok(json!({
-                    "ips": [
-                        { "address": "127.0.0.1", "name": "Loopback" }
-                    ]
-                })),
+                "list-ips" => {
+                    let ips = crate::net_ifaces::list_local_ipv4();
+                    Ok(json!({ "ips": ips }))
+                }
                 "start" => match self.start_instance(panel_id, payload).await {
                     Ok(v) => Ok(v),
                     Err(e) => Ok(json!({ "ok": false, "error": e.to_string() })),

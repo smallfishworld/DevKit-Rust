@@ -20,10 +20,10 @@ use std::sync::Arc;
 use windows::core::PCWSTR;
 #[cfg(windows)]
 use windows::Win32::Devices::Communication::{
-    CLRDTR, CLRRTS, COMMTIMEOUTS, DCB, EVENPARITY, EscapeCommFunction, GetCommModemStatus,
-    GetCommState, MODEM_STATUS_FLAGS, MS_CTS_ON, MS_DSR_ON, MS_RING_ON, MS_RLSD_ON, NOPARITY,
-    ODDPARITY, ONESTOPBIT, PURGE_RXABORT, PURGE_TXABORT, PurgeComm, SETDTR, SETRTS,
-    SetCommState, SetCommTimeouts, SetupComm, TWOSTOPBITS,
+    CLRBREAK, CLRDTR, CLRRTS, COMMTIMEOUTS, DCB, EVENPARITY, EscapeCommFunction,
+    GetCommModemStatus, GetCommState, MODEM_STATUS_FLAGS, MS_CTS_ON, MS_DSR_ON, MS_RING_ON,
+    MS_RLSD_ON, NOPARITY, ODDPARITY, ONESTOPBIT, PURGE_RXABORT, PURGE_TXABORT, PurgeComm,
+    SETBREAK, SETDTR, SETRTS, SetCommState, SetCommTimeouts, SetupComm, TWOSTOPBITS,
 };
 #[cfg(windows)]
 use windows::Win32::Foundation::{
@@ -404,6 +404,15 @@ impl WinSerialControl {
     pub fn set_rts(&self, on: bool) -> Result<()> {
         unsafe { EscapeCommFunction(self.handle.0, if on { SETRTS } else { CLRRTS }) }
             .map_err(|e| anyhow!("设置 RTS 失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn send_break(&self, duration_ms: u64) -> Result<()> {
+        unsafe { EscapeCommFunction(self.handle.0, SETBREAK) }
+            .map_err(|e| anyhow!("发送串口 Break 失败: {e}"))?;
+        std::thread::sleep(std::time::Duration::from_millis(duration_ms.clamp(50, 2000)));
+        unsafe { EscapeCommFunction(self.handle.0, CLRBREAK) }
+            .map_err(|e| anyhow!("清除串口 Break 失败: {e}"))?;
         Ok(())
     }
 }

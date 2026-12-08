@@ -4,7 +4,7 @@
  * 左侧列表 + 无弹窗录制 + 多步骤编辑（命令 / 延时 / 按键）
  * 宏库与录制状态为全局共享（composables/useTermMacros）
  */
-import { computed, onMounted, reactive, ref, watch, watchEffect } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch, watchEffect } from 'vue'
 import { usePanelMessage } from '@renderer/composables/panelOverlays'
 import { usePanelDocument } from '@renderer/composables/usePanelWindow'
 import { ArrowDown, ArrowRight, CopyDocument, Delete, EditPen, Plus, Timer, VideoCamera } from '@element-plus/icons-vue'
@@ -273,14 +273,219 @@ async function onPlay(cmd: QuickCmd): Promise<void> {
   }
 }
 
-// ---------- 多选 / 拖拽（排序 + 分组移动） ----------
+// ---------- 多选 / 指针拖拽（排序 + 分组移动，兼容 Tauri WebView2/WKWebView） ----------
 const selected = ref(new Set<string>())
 /** 是否有命令正在拖动：只有拖动时才显示「移出分组」落区，平时侧栏底部就是干净的留白 */
 const dragging = ref(false)
 const dragOver = ref('') // 悬停目标：分组名 / '__tail__' / 'item:<name>'（插到该命令前） / 'itemafter:<name>'（插到该命令后）
+const dragGrp = ref('') // 正在拖动的分组名
+const grpDropOver = ref('') // 分组排序悬停目标
+const cmdListRef = ref<HTMLElement | null>(null)
+const dragGhost = reactive({ visible: false, label: '', x: 0, y: 0 })
+
+const DRAG_THRESHOLD_PX = 5
+let suppressClickUntil = 0
+
+interface PointerDragState {
+  kind: 'cmd' | 'group'
+  name: string
+  startX: number
+  startY: number
+  active: boolean
+  preSelected: boolean
+}
+let activeDrag: PointerDragState | null = null
+
+function isInteractiveControl(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return Boolean(target.closest('button, .el-button, input, textarea, select, a'))
+}
+
+function resetDragVisuals(): void {
+  dragging.value = false
+  dragOver.value = ''
+  dragGrp.value = ''
+  grpDropOver.value = ''
+  dragGhost.visible = false
+  dragGhost.label = ''
+}
+
+function detachPointerDragListeners(): void {
+  const owner = ownerDocument.value
+  owner.removeEventListener('pointermove', onDocPointerMove, true)
+  owner.removeEventListener('pointerup', onDocPointerUp, true)
+  owner.removeEventListener('pointercancel', onDocPointerCancel, true)
+}
+
+function cancelActivePointerDrag(): void {
+  if (!activeDrag) return
+  const wasActive = activeDrag.active
+  const preSelected = activeDrag.preSelected
+  const name = activeDrag.name
+  const kind = activeDrag.kind
+  activeDrag = null
+  detachPointerDragListeners()
+  if (wasActive && kind === 'cmd' && !preSelected) {
+    const next = new Set(selected.value)
+    next.delete(name)
+    selected.value = next
+  }
+  resetDragVisuals()
+}
+
+function updateDropTargetFromPoint(clientX: number, clientY: number): void {
+  const drag = activeDrag
+  if (!drag || !drag.active) return
+
+  // 列表边缘自动滚动
+  const listEl = cmdListRef.value
+  if (listEl) {
+    const rect = listEl.getBoundingClientRect()
+    if (clientY < rect.top + 24 && clientY > rect.top - 40) listEl.scrollTop -= 8
+    else if (clientY > rect.bottom - 24 && clientY < rect.bottom + 40) listEl.scrollTop += 8
+  }
+
+  const el = ownerDocument.value.elementFromPoint(clientX, clientY)
+  if (!el) {
+    dragOver.value = ''
+    grpDropOver.value = ''
+    return
+  }
+
+  if (drag.kind === 'group') {
+    const grpEl = el.closest('[data-group-head], [data-group-name]') as HTMLElement | null
+    const targetGrp = grpEl?.dataset.groupHead ?? grpEl?.dataset.groupName ?? ''
+    grpDropOver.value = targetGrp
+    dragOver.value = ''
+    return
+  }
+
+  // 拖动命令：优先命中底部移出分组落区 -> 命令行 -> 分组容器
+  if (el.closest('[data-cmd-tail]')) {
+    dragOver.value = '__tail__'
+    grpDropOver.value = ''
+    return
+  }
+  const itemEl = el.closest('[data-cmd-name]') as HTMLElement | null
+  if (itemEl?.dataset.cmdName) {
+    const targetName = itemEl.dataset.cmdName
+    const rect = itemEl.getBoundingClientRect()
+    dragOver.value = clientY - rect.top < rect.height / 2 ? `item:${targetName}` : `itemafter:${targetName}`
+    grpDropOver.value = ''
+    return
+  }
+  const grpEl = el.closest('[data-group-name]') as HTMLElement | null
+  if (grpEl?.dataset.groupName) {
+    dragOver.value = grpEl.dataset.groupName
+    grpDropOver.value = ''
+    return
+  }
+  dragOver.value = ''
+  grpDropOver.value = ''
+}
+
+function onDocPointerMove(e: PointerEvent): void {
+  const drag = activeDrag
+  if (!drag) return
+  if (!drag.active) {
+    const dx = e.clientX - drag.startX
+    const dy = e.clientY - drag.startY
+    if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
+    drag.active = true
+    if (drag.kind === 'cmd') {
+      const next = new Set(selected.value)
+      next.add(drag.name)
+      selected.value = next
+      dragging.value = true
+      dragGhost.label = next.size > 1 ? `${drag.name} (+${next.size - 1})` : drag.name
+    } else {
+      dragGrp.value = drag.name
+      dragGhost.label = drag.name
+    }
+    dragGhost.visible = true
+  }
+  e.preventDefault()
+  dragGhost.x = e.clientX + 12
+  dragGhost.y = e.clientY + 10
+  updateDropTargetFromPoint(e.clientX, e.clientY)
+}
+
+function onDocPointerUp(e: PointerEvent): void {
+  const drag = activeDrag
+  if (!drag) return
+  activeDrag = null
+  detachPointerDragListeners()
+
+  if (!drag.active) {
+    resetDragVisuals()
+    return
+  }
+
+  // 抑制拖拽释放后紧随其后的 click，避免误执行命令或折叠分组
+  suppressClickUntil = Date.now() + 260
+  updateDropTargetFromPoint(e.clientX, e.clientY)
+
+  const targetDragOver = dragOver.value
+  const targetGrpOver = grpDropOver.value
+  const draggedGroup = dragGrp.value
+
+  if (drag.kind === 'group') {
+    resetDragVisuals()
+    if (draggedGroup && targetGrpOver && draggedGroup !== targetGrpOver) {
+      void reorderGroups(draggedGroup, targetGrpOver)
+    }
+    return
+  }
+
+  // 命令落点分发
+  if (targetDragOver.startsWith('item:')) {
+    void onItemDrop(targetDragOver.slice(5), false)
+  } else if (targetDragOver.startsWith('itemafter:')) {
+    void onItemDrop(targetDragOver.slice(10), true)
+  } else if (targetDragOver === '__tail__') {
+    void onDrop('')
+  } else if (targetDragOver) {
+    void onDrop(targetDragOver)
+  } else if (!drag.preSelected) {
+    const next = new Set(selected.value)
+    next.delete(drag.name)
+    selected.value = next
+  }
+  resetDragVisuals()
+}
+
+function onDocPointerCancel(): void {
+  cancelActivePointerDrag()
+}
+
+function startPointerDrag(kind: 'cmd' | 'group', name: string, e: PointerEvent): void {
+  if (e.button !== 0 || isInteractiveControl(e.target)) return
+  cancelActivePointerDrag()
+  activeDrag = {
+    kind,
+    name,
+    startX: e.clientX,
+    startY: e.clientY,
+    active: false,
+    preSelected: kind === 'cmd' && selected.value.has(name)
+  }
+  const owner = ownerDocument.value
+  owner.addEventListener('pointermove', onDocPointerMove, true)
+  owner.addEventListener('pointerup', onDocPointerUp, true)
+  owner.addEventListener('pointercancel', onDocPointerCancel, true)
+}
+
+function onItemPointerDown(name: string, e: PointerEvent): void {
+  startPointerDrag('cmd', name, e)
+}
+
+function onGrpPointerDown(name: string, e: PointerEvent): void {
+  startPointerDrag('group', name, e)
+}
 
 /** 点击命令：Ctrl/Shift 多选，否则执行该命令 */
 function onItemClick(name: string, e: MouseEvent): void {
+  if (Date.now() < suppressClickUntil) return
   const cmd = quickCmds.value.find((c) => c.name === name)
   if (!cmd) return
   if (e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -294,48 +499,19 @@ function onItemClick(name: string, e: MouseEvent): void {
   onPlay(cmd)
 }
 
-/** 开始拖动命令：把被拖项并入已选中集合，整体一起移动 */
-function onDragStart(name: string, e: DragEvent): void {
-  const next = new Set(selected.value)
-  next.add(name)
-  selected.value = next
-  dragging.value = true
-  e.dataTransfer!.effectAllowed = 'move'
-  e.dataTransfer!.setData('text/plain', [...next].join('\n'))
+function onGroupHeadClick(name: string): void {
+  if (Date.now() < suppressClickUntil) return
+  toggleGroup(name)
 }
 
-/** 拖动结束（无论落在哪里）：复位落区，避免「拖到此处」提示残留在侧栏底部 */
-function onDragEnd(): void {
-  dragging.value = false
-  dragOver.value = ''
-}
-
-/** 拖动悬停判定：行上半部 = 插到该命令前，下半部 = 插到该命令后 */
-function onItemDragOver(name: string, e: DragEvent): void {
-  const el = e.currentTarget as HTMLElement
-  const rect = el.getBoundingClientRect()
-  dragOver.value = e.clientY - rect.top < rect.height / 2 ? `item:${name}` : `itemafter:${name}`
-}
-
-function onItemDragLeave(name: string, e: DragEvent): void {
-  // Chromium 指针移到行内子元素也会触发父级 dragleave，relatedTarget 仍在行内时忽略
-  const el = e.currentTarget as HTMLElement
-  if (e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return
-  if (dragOver.value === `item:${name}` || dragOver.value === `itemafter:${name}`) dragOver.value = ''
-}
-
-/** 命令行 drop：按悬停位置插到锚点前/后，组别跟随锚点（锚点在组内即移入该组）。
- *  行级 dragover/drop 已加 .stop：事件若冒泡到分组容器，会把 dragOver 覆盖成组名
- *  （after 判定失效退化为插前），drop 还会再触发一次 moveToGroup 移到组尾。 */
-async function onItemDrop(anchorName: string): Promise<void> {
-  const after = dragOver.value === `itemafter:${anchorName}`
+/** 命令行 drop：按悬停位置插到锚点前/后，组别跟随锚点（锚点在组内即移入该组） */
+async function onItemDrop(anchorName: string, after: boolean): Promise<void> {
   const names = [...selected.value]
   if (names.length === 0) {
     dragOver.value = ''
     return
   }
   if (names.includes(anchorName) && names.length === 1) {
-    // 拖到自身上：无操作，但须复位选中与指示，否则残留到下次拖动
     selected.value = new Set()
     dragOver.value = ''
     return
@@ -345,8 +521,6 @@ async function onItemDrop(anchorName: string): Promise<void> {
     dragOver.value = ''
     return
   }
-  // 插入点判定抽为纯函数 resolveDropInsertion（共享模块，可单测）；
-  // beforeName 为 null 表示插到列表末尾（reorderCmds 对不存在的 beforeName 即插末尾）
   const { beforeName, group } = resolveDropInsertion(quickCmds.value, anchorName, names, after)
   await reorderCmds(names, beforeName ?? '__end__', group)
   selected.value = new Set()
@@ -362,38 +536,17 @@ async function onDrop(group: string): Promise<void> {
   dragOver.value = ''
 }
 
-// ---------- 分组拖动排序 ----------
-const dragGrp = ref('') // 正在拖动的分组名
-const grpDropOver = ref('') // 分组排序悬停目标
-
-function onGrpDragStart(name: string, e: DragEvent): void {
-  dragGrp.value = name
-  e.dataTransfer!.setData('text/plain', `__group__:${name}`)
-  e.dataTransfer!.effectAllowed = 'move'
-}
-
-function onGrpDragEnd(): void {
-  dragGrp.value = ''
-  grpDropOver.value = ''
-  dragOver.value = ''
-}
-
-/** 分组头 drop：拖的是组 → 插到目标组之前；拖的是命令 → 移入该组 */
-async function onGrpDrop(before: string): Promise<void> {
-  const dragged = dragGrp.value
-  if (dragged) {
-    onGrpDragEnd()
-    if (dragged === before) return
-    await reorderGroups(dragged, before)
-    return
-  }
-  await onDrop(before)
-}
+onUnmounted(() => {
+  cancelActivePointerDrag()
+})
 
 watchEffect((onCleanup) => {
   const owner = ownerDocument.value
   const cancelSelection = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && selected.value.size > 0) selected.value = new Set()
+    if (e.key === 'Escape') {
+      if (activeDrag) cancelActivePointerDrag()
+      else if (selected.value.size > 0) selected.value = new Set()
+    }
   }
   owner.addEventListener('keydown', cancelSelection)
   onCleanup(() => owner.removeEventListener('keydown', cancelSelection))
@@ -417,7 +570,7 @@ async function onImport(): Promise<void> {
 </script>
 
 <template>
-  <div class="quick-cmd">
+  <div class="quick-cmd" :class="{ 'is-dragging': dragging || !!dragGrp }">
     <div class="sessions-head cmd-head">
       <span>{{ t('quickCmd.title') }}</span>
       <span class="cmd-head-actions">
@@ -442,28 +595,22 @@ async function onImport(): Promise<void> {
         </el-dropdown>
       </span>
     </div>
-    <div class="cmd-list">
+    <div ref="cmdListRef" class="cmd-list">
       <!-- 分组（可展开/收起；整组作为拖放目标，命令拖到组内任意处即可移入） -->
       <div
         v-for="g in grouped.groups"
         :key="g.name"
         class="cmd-group"
         :class="{ 'drop-hover': dragOver === g.name }"
-        @dragover.prevent="dragOver = g.name"
-        @dragleave="dragOver === g.name ? (dragOver = '') : null"
-        @drop.prevent="onDrop(g.name)"
+        :data-group-name="g.name"
       >
         <div
           class="cmd-group-head"
           :class="{ 'grp-drop-hover': grpDropOver === g.name }"
-          draggable="true"
+          :data-group-head="g.name"
           :title="t('quickCmdUi.dragGroupTitle')"
-          @click="toggleGroup(g.name)"
-          @dragstart="onGrpDragStart(g.name, $event)"
-          @dragend="onGrpDragEnd"
-          @dragover.prevent="grpDropOver = g.name"
-          @dragleave="grpDropOver === g.name ? (grpDropOver = '') : null"
-          @drop.prevent="onGrpDrop(g.name)"
+          @click="onGroupHeadClick(g.name)"
+          @pointerdown="onGrpPointerDown(g.name, $event)"
         >
           <el-icon class="grp-arrow">
             <ArrowDown v-if="!collapsed.has(g.name)" />
@@ -500,14 +647,11 @@ async function onImport(): Promise<void> {
               dragOver === 'item:' + it.cmd.name ? 'drop-before' : '',
               dragOver === 'itemafter:' + it.cmd.name ? 'drop-after' : ''
             ]"
-            draggable="true"
+            :data-cmd-name="it.cmd.name"
+            :data-drag="dragging && selected.has(it.cmd.name) ? '1' : undefined"
             :title="it.cmd.steps.map(stepPreview).join(' → ')"
             @click="onItemClick(it.cmd.name, $event)"
-            @dragstart="onDragStart(it.cmd.name, $event)"
-            @dragend="onDragEnd"
-            @dragover.prevent.stop="onItemDragOver(it.cmd.name, $event)"
-            @dragleave="onItemDragLeave(it.cmd.name, $event)"
-            @drop.prevent.stop="onItemDrop(it.cmd.name)"
+            @pointerdown="onItemPointerDown(it.cmd.name, $event)"
           >
             <span class="cmd-name">{{ it.cmd.name }}</span>
             <span class="cmd-ops">
@@ -538,14 +682,11 @@ async function onImport(): Promise<void> {
           dragOver === 'item:' + it.cmd.name ? 'drop-before' : '',
           dragOver === 'itemafter:' + it.cmd.name ? 'drop-after' : ''
         ]"
-        draggable="true"
+        :data-cmd-name="it.cmd.name"
+        :data-drag="dragging && selected.has(it.cmd.name) ? '1' : undefined"
         :title="it.cmd.steps.map(stepPreview).join(' → ')"
         @click="onItemClick(it.cmd.name, $event)"
-        @dragstart="onDragStart(it.cmd.name, $event)"
-        @dragend="onDragEnd"
-        @dragover.prevent.stop="onItemDragOver(it.cmd.name, $event)"
-        @dragleave="onItemDragLeave(it.cmd.name, $event)"
-        @drop.prevent.stop="onItemDrop(it.cmd.name)"
+        @pointerdown="onItemPointerDown(it.cmd.name, $event)"
       >
         <span class="cmd-name">{{ it.cmd.name }}</span>
         <span class="cmd-ops">
@@ -577,11 +718,17 @@ async function onImport(): Promise<void> {
     <div
       class="cmd-tail"
       :class="{ active: dragOver === '__tail__', visible: dragging }"
-      @dragover.prevent="dragOver = '__tail__'"
-      @dragleave="dragOver === '__tail__' ? (dragOver = '') : null"
-      @drop.prevent="onDrop('')"
+      data-cmd-tail="1"
     >
       <span v-if="dragging">{{ t('quickCmdUi.dropOutGroup') }}</span>
+    </div>
+
+    <div
+      v-if="dragGhost.visible"
+      class="drag-ghost"
+      :style="{ left: dragGhost.x + 'px', top: dragGhost.y + 'px' }"
+    >
+      {{ dragGhost.label }}
     </div>
 
     <!-- 新建分组 -->
@@ -709,6 +856,24 @@ async function onImport(): Promise<void> {
 /* 组件填满侧栏：标题固定，列表自己滚动，剩下的高度留给底部落区。
    这样侧栏再长也不会出现「上面一小块、下面一大片空白」 */
 .quick-cmd { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }
+.quick-cmd.is-dragging { user-select: none; cursor: grabbing; }
+.drag-ghost {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--el-color-primary);
+  background: var(--el-bg-color-overlay);
+  border: 1px solid var(--el-color-primary);
+  box-shadow: var(--el-box-shadow-light);
+  white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .cmd-head { display:flex; align-items:center; justify-content:space-between; gap:4px; margin-bottom:6px; font-size:13px; font-weight:600; flex:none; }
 .cmd-head-actions { display:flex; gap:2px; }

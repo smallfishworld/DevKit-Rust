@@ -10,7 +10,10 @@ use devkit_core::codec::decode_bytes;
 use devkit_core::log_index::IndexedLogFile;
 use devkit_core::logtext::tx_audit_line;
 use devkit_core::terminal_stream::OutputWindow;
-use devkit_core::transfer::build_ymodem_header_block;
+use devkit_core::transfer::{
+    build_ymodem_block, build_ymodem_header_block, verify_ymodem_block, ACK, CAN, CRC_REQ, EOT,
+    NAK, SOH, STX,
+};
 use devkit_core::vtguard::VtGuard;
 use devkit_plugins::bridge::{
     SecretRedactor, StreamDataEvent, StreamHub, Transport, TransportSecretFn, TransportWriteFn,
@@ -1079,6 +1082,141 @@ impl ToolService for SerialService {
                         .await?;
                     Ok(payload)
                 }
+                "file:pick" => {
+                    if let Some(path) = self
+                        .ui
+                        .pick_file("选择待发送文件", vec![("All Files".into(), vec!["*".into()])])
+                        .await
+                    {
+                        Ok(json!({ "ok": true, "path": path }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
+                "file:pick-dir" => {
+                    if let Some(dir) = self.ui.pick_directory("选择文件接收目录").await {
+                        Ok(json!({ "ok": true, "path": dir }))
+                    } else {
+                        Ok(json!({ "ok": false, "canceled": true }))
+                    }
+                }
+                "file:send" => {
+                    let protocol = payload
+                        .get("protocol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ymodem")
+                        .to_lowercase();
+                    let file_path = payload
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少待发送文件路径"))?
+                        .to_string();
+                    let data = tokio::fs::read(&file_path).await?;
+                    let filename = Path::new(&file_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("firmware.bin")
+                        .to_string();
+                    let total = data.len() as u64;
+                    let (tx_queue, transfer_cancel, connection_id) = {
+                        let map = self.sessions.lock().await;
+                        let Some(s) = map.get(panel_id) else {
+                            return Err(anyhow!("串口未打开"));
+                        };
+                        (s.tx_queue.clone(), s.transfer_cancel.clone(), s.connection_id)
+                    };
+                    if protocol != "ymodem" {
+                        self.sink.emit(ToolEvent {
+                            tool: "serial".into(),
+                            panel_id: panel_id.to_string(),
+                            event_type: "transfer".into(),
+                            payload: json!({
+                                "state": "error",
+                                "protocol": protocol,
+                                "dir": "send",
+                                "name": filename,
+                                "bytes": 0,
+                                "total": total,
+                                "error": "当前版本串口文件传输仅支持 YMODEM 协议，请切换为 YMODEM 后重试"
+                            }),
+                        });
+                        return Ok(json!({ "ok": false, "error": "暂仅支持 YMODEM 协议" }));
+                    }
+                    transfer_cancel.store(false, Ordering::Relaxed);
+                    let rx_sub = self.stream_hub.lock().await.rx_publisher().subscribe();
+                    let sink = self.sink.clone();
+                    let pid = panel_id.to_string();
+                    tokio::spawn(async move {
+                        run_ymodem_send(
+                            sink,
+                            pid,
+                            connection_id,
+                            filename,
+                            data,
+                            tx_queue,
+                            rx_sub,
+                            transfer_cancel,
+                        )
+                        .await;
+                    });
+                    Ok(json!({ "ok": true }))
+                }
+                "file:recv" => {
+                    let protocol = payload
+                        .get("protocol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ymodem")
+                        .to_lowercase();
+                    let dir_path = payload
+                        .get("dir")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("缺少接收保存目录"))?
+                        .to_string();
+                    if !Path::new(&dir_path).is_dir() {
+                        return Err(anyhow!("接收目录不存在: {dir_path}"));
+                    }
+                    let (tx_queue, transfer_cancel, connection_id) = {
+                        let map = self.sessions.lock().await;
+                        let Some(s) = map.get(panel_id) else {
+                            return Err(anyhow!("串口未打开"));
+                        };
+                        (s.tx_queue.clone(), s.transfer_cancel.clone(), s.connection_id)
+                    };
+                    if protocol != "ymodem" {
+                        self.sink.emit(ToolEvent {
+                            tool: "serial".into(),
+                            panel_id: panel_id.to_string(),
+                            event_type: "transfer".into(),
+                            payload: json!({
+                                "state": "error",
+                                "protocol": protocol,
+                                "dir": "recv",
+                                "name": "",
+                                "bytes": 0,
+                                "total": 0,
+                                "error": "当前版本串口文件传输仅支持 YMODEM 协议，请切换为 YMODEM 后重试"
+                            }),
+                        });
+                        return Ok(json!({ "ok": false, "error": "暂仅支持 YMODEM 协议" }));
+                    }
+                    transfer_cancel.store(false, Ordering::Relaxed);
+                    let rx_sub = self.stream_hub.lock().await.rx_publisher().subscribe();
+                    let sink = self.sink.clone();
+                    let pid = panel_id.to_string();
+                    tokio::spawn(async move {
+                        run_ymodem_recv(
+                            sink,
+                            pid,
+                            connection_id,
+                            PathBuf::from(dir_path),
+                            tx_queue,
+                            rx_sub,
+                            transfer_cancel,
+                        )
+                        .await;
+                    });
+                    Ok(json!({ "ok": true }))
+                }
                 "file:send-ymodem" => {
                     let file_path = payload
                         .get("path")
@@ -1205,6 +1343,490 @@ impl ToolService for SerialService {
     }
 }
 
+struct YmodemRxReader {
+    panel_id: String,
+    connection_id: u64,
+    rx: tokio::sync::broadcast::Receiver<StreamDataEvent>,
+    buf: std::collections::VecDeque<u8>,
+}
+
+impl YmodemRxReader {
+    fn new(
+        panel_id: String,
+        connection_id: u64,
+        rx: tokio::sync::broadcast::Receiver<StreamDataEvent>,
+    ) -> Self {
+        Self {
+            panel_id,
+            connection_id,
+            rx,
+            buf: std::collections::VecDeque::new(),
+        }
+    }
+
+    async fn read_byte(&mut self, timeout: Duration, cancel: &AtomicBool) -> Result<Option<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("CANCELLED"));
+            }
+            if let Some(b) = self.buf.pop_front() {
+                return Ok(Some(b));
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            let slice = rem.min(Duration::from_millis(100));
+            match tokio::time::timeout(slice, self.rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    if ev.transport == Transport::Serial
+                        && ev.panel_id == self.panel_id
+                        && ev.connection_id == self.connection_id
+                    {
+                        self.buf.extend(ev.bytes);
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    return Err(anyhow!("串口接收通道已关闭"));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    async fn read_exact(
+        &mut self,
+        len: usize,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut out = Vec::with_capacity(len);
+        let deadline = Instant::now() + timeout;
+        while out.len() < len {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            match self.read_byte(rem, cancel).await? {
+                Some(b) => out.push(b),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+async fn send_serial_raw(tx_queue: &std_mpsc::Sender<TxPacket>, bytes: Vec<u8>) -> Result<()> {
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    tx_queue
+        .send(TxPacket {
+            bytes,
+            audit_line: None,
+            ack: Some(ack_tx),
+        })
+        .map_err(|_| anyhow!("串口发送通道已关闭"))?;
+    match ack_rx.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(anyhow!("串口写入失败: {e}")),
+        Err(_) => Err(anyhow!("串口发送线程已退出")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_transfer_evt(
+    sink: &Arc<dyn EventSink>,
+    panel_id: &str,
+    state: &str,
+    dir: &str,
+    name: &str,
+    bytes: u64,
+    total: u64,
+    error: Option<String>,
+) {
+    let mut payload = json!({
+        "state": state,
+        "protocol": "ymodem",
+        "dir": dir,
+        "name": name,
+        "bytes": bytes,
+        "total": total
+    });
+    if let Some(err) = error {
+        payload["error"] = Value::String(err);
+    }
+    sink.emit(ToolEvent {
+        tool: "serial".into(),
+        panel_id: panel_id.to_string(),
+        event_type: "transfer".into(),
+        payload,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ymodem_send(
+    sink: Arc<dyn EventSink>,
+    panel_id: String,
+    connection_id: u64,
+    filename: String,
+    data: Vec<u8>,
+    tx_queue: std_mpsc::Sender<TxPacket>,
+    rx_sub: tokio::sync::broadcast::Receiver<StreamDataEvent>,
+    cancel: Arc<AtomicBool>,
+) {
+    let total = data.len() as u64;
+    emit_transfer_evt(&sink, &panel_id, "start", "send", &filename, 0, total, None);
+    let mut reader = YmodemRxReader::new(panel_id.clone(), connection_id, rx_sub);
+
+    let res: Result<()> = async {
+        // 1. 等待接收端发出 'C'（最长 30 秒）
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut got_c = false;
+        while Instant::now() < deadline {
+            if let Some(b) = reader.read_byte(Duration::from_millis(500), &cancel).await? {
+                if b == CRC_REQ {
+                    got_c = true;
+                    break;
+                }
+                if b == CAN {
+                    return Err(anyhow!("对端取消传输"));
+                }
+            }
+        }
+        if !got_c {
+            return Err(anyhow!("等待接收端 YMODEM 启动信号 ('C') 超时"));
+        }
+
+        // 2. 发送 Block 0 文件头，等待 ACK + 'C'
+        let header = build_ymodem_header_block(&filename, total);
+        let mut hdr_acked = false;
+        for _ in 0..6 {
+            send_serial_raw(&tx_queue, header.clone()).await?;
+            if let Some(b) = reader.read_byte(Duration::from_secs(5), &cancel).await? {
+                if b == ACK {
+                    hdr_acked = true;
+                    break;
+                }
+                if b == CAN {
+                    return Err(anyhow!("对端取消传输"));
+                }
+            }
+        }
+        if !hdr_acked {
+            return Err(anyhow!("YMODEM 文件头确认超时"));
+        }
+        // 等待接收端发送数据阶段的 'C'
+        let mut ready_for_data = false;
+        let data_c_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < data_c_deadline {
+            if let Some(b) = reader.read_byte(Duration::from_millis(500), &cancel).await? {
+                if b == CRC_REQ {
+                    ready_for_data = true;
+                    break;
+                }
+                if b == CAN {
+                    return Err(anyhow!("对端取消传输"));
+                }
+            }
+        }
+        if !ready_for_data {
+            return Err(anyhow!("等待接收端数据启动信号 ('C') 超时"));
+        }
+
+        // 3. 分块发送文件内容（默认 1024B STX，尾块 <= 128B 用 128B SOH）
+        let mut offset = 0usize;
+        let mut seq: u8 = 1;
+        while offset < data.len() {
+            let remaining = data.len() - offset;
+            let use_1k = remaining > 128;
+            let chunk_size = if use_1k { 1024 } else { 128 };
+            let end = (offset + chunk_size).min(data.len());
+            let frame = build_ymodem_block(seq, &data[offset..end], use_1k, 0x1A);
+            let mut blk_acked = false;
+            for _ in 0..8 {
+                send_serial_raw(&tx_queue, frame.clone()).await?;
+                if let Some(b) = reader.read_byte(Duration::from_secs(5), &cancel).await? {
+                    if b == ACK {
+                        blk_acked = true;
+                        break;
+                    }
+                    if b == CAN {
+                        return Err(anyhow!("对端取消传输"));
+                    }
+                }
+            }
+            if !blk_acked {
+                return Err(anyhow!("YMODEM 数据块 #{seq} 确认失败"));
+            }
+            offset = end;
+            seq = seq.wrapping_add(1);
+            emit_transfer_evt(
+                &sink,
+                &panel_id,
+                "progress",
+                "send",
+                &filename,
+                offset as u64,
+                total,
+                None,
+            );
+        }
+
+        // 4. EOT 结束握手（兼容双 EOT 与单 EOT 接收器）
+        let mut eot_done = false;
+        for _ in 0..5 {
+            send_serial_raw(&tx_queue, vec![EOT]).await?;
+            if let Some(b) = reader.read_byte(Duration::from_secs(5), &cancel).await? {
+                if b == ACK {
+                    eot_done = true;
+                    break;
+                }
+                if b == NAK {
+                    continue;
+                }
+                if b == CAN {
+                    return Err(anyhow!("对端取消传输"));
+                }
+            }
+        }
+        if !eot_done {
+            return Err(anyhow!("YMODEM EOT 确认超时"));
+        }
+
+        // 5. 等待批次结束 'C' 并发送空 Block 0
+        let _ = reader.read_byte(Duration::from_secs(3), &cancel).await?;
+        let empty_end = build_ymodem_block(0, &[], false, 0x00);
+        send_serial_raw(&tx_queue, empty_end).await?;
+        let _ = reader.read_byte(Duration::from_secs(3), &cancel).await?;
+        Ok(())
+    }
+    .await;
+
+    match res {
+        Ok(()) => emit_transfer_evt(&sink, &panel_id, "done", "send", &filename, total, total, None),
+        Err(e) if e.to_string() == "CANCELLED" => {
+            let _ = send_serial_raw(&tx_queue, vec![CAN, CAN, CAN, CAN, CAN]).await;
+            emit_transfer_evt(&sink, &panel_id, "cancel", "send", &filename, 0, total, None);
+        }
+        Err(e) => {
+            emit_transfer_evt(
+                &sink,
+                &panel_id,
+                "error",
+                "send",
+                &filename,
+                0,
+                total,
+                Some(e.to_string()),
+            );
+        }
+    }
+}
+
+fn parse_ymodem_header(block: &[u8]) -> (String, Option<u64>) {
+    let name_end = block.iter().position(|&b| b == 0).unwrap_or(block.len());
+    let raw_name = String::from_utf8_lossy(&block[..name_end]).trim().to_string();
+    let safe_name = Path::new(&raw_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let size = if name_end + 1 < block.len() {
+        let rest = &block[name_end + 1..];
+        let meta_end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        let meta_str = String::from_utf8_lossy(&rest[..meta_end]);
+        meta_str
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+    } else {
+        None
+    };
+    (safe_name, size)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ymodem_recv(
+    sink: Arc<dyn EventSink>,
+    panel_id: String,
+    connection_id: u64,
+    dir: PathBuf,
+    tx_queue: std_mpsc::Sender<TxPacket>,
+    rx_sub: tokio::sync::broadcast::Receiver<StreamDataEvent>,
+    cancel: Arc<AtomicBool>,
+) {
+    emit_transfer_evt(&sink, &panel_id, "start", "recv", "", 0, 0, None);
+    let mut reader = YmodemRxReader::new(panel_id.clone(), connection_id, rx_sub);
+    let mut last_name = String::new();
+    let mut last_total = 0u64;
+
+    let res: Result<(String, u64)> = async {
+        // 1. 周期发送 'C' 等待 Block 0
+        let mut header_block = None;
+        for _ in 0..30 {
+            send_serial_raw(&tx_queue, vec![CRC_REQ]).await?;
+            if let Some(first) = reader.read_byte(Duration::from_secs(1), &cancel).await? {
+                if first == SOH || first == STX {
+                    let body_len = if first == STX { 1024 + 4 } else { 128 + 4 };
+                    if let Some(rest) = reader
+                        .read_exact(body_len, Duration::from_secs(5), &cancel)
+                        .await?
+                    {
+                        let mut frame = Vec::with_capacity(1 + body_len);
+                        frame.push(first);
+                        frame.extend_from_slice(&rest);
+                        if let Ok((0, payload)) = verify_ymodem_block(&frame) {
+                            header_block = Some(payload.to_vec());
+                            break;
+                        }
+                        let _ = send_serial_raw(&tx_queue, vec![NAK]).await;
+                    }
+                } else if first == CAN {
+                    return Err(anyhow!("对端取消传输"));
+                }
+            }
+        }
+        let Some(hdr_bytes) = header_block else {
+            return Err(anyhow!("等待发送端 YMODEM 文件头超时"));
+        };
+        let (filename, declared_size) = parse_ymodem_header(&hdr_bytes);
+        if filename.is_empty() {
+            send_serial_raw(&tx_queue, vec![ACK]).await?;
+            return Ok((String::new(), 0));
+        }
+        last_name = filename.clone();
+        last_total = declared_size.unwrap_or(0);
+        emit_transfer_evt(
+            &sink,
+            &panel_id,
+            "start",
+            "recv",
+            &filename,
+            0,
+            last_total,
+            None,
+        );
+
+        // 确认文件头并请求数据块
+        send_serial_raw(&tx_queue, vec![ACK, CRC_REQ]).await?;
+
+        let mut received = Vec::new();
+        let mut expected_seq: u8 = 1;
+        let mut eot_seen = 0u8;
+        let mut retries = 0u8;
+
+        loop {
+            let Some(first) = reader.read_byte(Duration::from_secs(10), &cancel).await? else {
+                retries += 1;
+                if retries >= 6 {
+                    return Err(anyhow!("YMODEM 接收数据超时"));
+                }
+                send_serial_raw(&tx_queue, vec![NAK]).await?;
+                continue;
+            };
+            match first {
+                SOH | STX => {
+                    let body_len = if first == STX { 1024 + 4 } else { 128 + 4 };
+                    let Some(rest) = reader
+                        .read_exact(body_len, Duration::from_secs(5), &cancel)
+                        .await?
+                    else {
+                        send_serial_raw(&tx_queue, vec![NAK]).await?;
+                        continue;
+                    };
+                    let mut frame = Vec::with_capacity(1 + body_len);
+                    frame.push(first);
+                    frame.extend_from_slice(&rest);
+                    match verify_ymodem_block(&frame) {
+                        Ok((seq, payload)) if seq == expected_seq => {
+                            retries = 0;
+                            received.extend_from_slice(payload);
+                            expected_seq = expected_seq.wrapping_add(1);
+                            send_serial_raw(&tx_queue, vec![ACK]).await?;
+                            let shown = declared_size
+                                .map(|t| (received.len() as u64).min(t))
+                                .unwrap_or(received.len() as u64);
+                            emit_transfer_evt(
+                                &sink,
+                                &panel_id,
+                                "progress",
+                                "recv",
+                                &filename,
+                                shown,
+                                last_total.max(shown),
+                                None,
+                            );
+                        }
+                        Ok((seq, _)) if seq == expected_seq.wrapping_sub(1) => {
+                            // 重复帧：回 ACK
+                            send_serial_raw(&tx_queue, vec![ACK]).await?;
+                        }
+                        _ => {
+                            retries += 1;
+                            if retries >= 10 {
+                                return Err(anyhow!("YMODEM CRC 连续校验失败"));
+                            }
+                            send_serial_raw(&tx_queue, vec![NAK]).await?;
+                        }
+                    }
+                }
+                EOT => {
+                    eot_seen += 1;
+                    if eot_seen == 1 {
+                        send_serial_raw(&tx_queue, vec![NAK]).await?;
+                    } else {
+                        send_serial_raw(&tx_queue, vec![ACK, CRC_REQ]).await?;
+                        // 读取结束空 Block 0 并回 ACK
+                        if let Some(end_head) =
+                            reader.read_byte(Duration::from_secs(3), &cancel).await?
+                        {
+                            if end_head == SOH || end_head == STX {
+                                let body_len = if end_head == STX { 1024 + 4 } else { 128 + 4 };
+                                let _ = reader
+                                    .read_exact(body_len, Duration::from_secs(3), &cancel)
+                                    .await?;
+                                let _ = send_serial_raw(&tx_queue, vec![ACK]).await;
+                            }
+                        }
+                        break;
+                    }
+                }
+                CAN => return Err(anyhow!("对端取消传输")),
+                _ => {}
+            }
+        }
+
+        if let Some(sz) = declared_size {
+            if (received.len() as u64) > sz {
+                received.truncate(sz as usize);
+            }
+        }
+        let final_len = received.len() as u64;
+        let target_path = dir.join(&filename);
+        tokio::fs::write(&target_path, &received).await?;
+        Ok((filename, final_len))
+    }
+    .await;
+
+    match res {
+        Ok((name, sz)) => emit_transfer_evt(&sink, &panel_id, "done", "recv", &name, sz, sz, None),
+        Err(e) if e.to_string() == "CANCELLED" => {
+            let _ = send_serial_raw(&tx_queue, vec![CAN, CAN, CAN, CAN, CAN]).await;
+            emit_transfer_evt(&sink, &panel_id, "cancel", "recv", &last_name, 0, last_total, None);
+        }
+        Err(e) => {
+            emit_transfer_evt(
+                &sink,
+                &panel_id,
+                "error",
+                "recv",
+                &last_name,
+                0,
+                last_total,
+                Some(e.to_string()),
+            );
+        }
+    }
+}
+
 fn is_ch340_glitch_message(msg: &str) -> bool {
     let lower = msg.to_lowercase();
     lower.contains("setcommstate")
@@ -1311,5 +1933,95 @@ mod tests {
         assert!(res.is_ok());
         assert_eq!(attempts, 3);
         assert_eq!(written, b"ls\r");
+    }
+
+    #[tokio::test]
+    async fn ymodem_send_and_recv_roundtrip_multi_block_file() {
+        struct CollectSink(StdMutex<Vec<ToolEvent>>);
+        impl EventSink for CollectSink {
+            fn emit(&self, event: ToolEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let sink = Arc::new(CollectSink(StdMutex::new(Vec::new())));
+        let (rx_pub_a, _) = tokio::sync::broadcast::channel::<StreamDataEvent>(128);
+        let (rx_pub_b, _) = tokio::sync::broadcast::channel::<StreamDataEvent>(128);
+        let (tx_a, tx_a_rx) = std_mpsc::channel::<TxPacket>();
+        let (tx_b, tx_b_rx) = std_mpsc::channel::<TxPacket>();
+
+        // 交叉桥接：A 发 -> B 收，B 发 -> A 收
+        let b_pub = rx_pub_b.clone();
+        std::thread::spawn(move || {
+            while let Ok(pkt) = tx_a_rx.recv() {
+                let _ = b_pub.send(StreamDataEvent {
+                    transport: Transport::Serial,
+                    panel_id: "recv".into(),
+                    connection_id: 2,
+                    text: String::new(),
+                    bytes: pkt.bytes,
+                    received_at: 0,
+                });
+                if let Some(ack) = pkt.ack {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+        });
+        let a_pub = rx_pub_a.clone();
+        std::thread::spawn(move || {
+            while let Ok(pkt) = tx_b_rx.recv() {
+                let _ = a_pub.send(StreamDataEvent {
+                    transport: Transport::Serial,
+                    panel_id: "send".into(),
+                    connection_id: 1,
+                    text: String::new(),
+                    bytes: pkt.bytes,
+                    received_at: 0,
+                });
+                if let Some(ack) = pkt.ack {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+        });
+
+        let payload: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        let recv_dir = std::env::temp_dir().join(format!("devkit_ymodem_rt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&recv_dir);
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        let send_task = tokio::spawn(run_ymodem_send(
+            sink.clone(),
+            "send".into(),
+            1,
+            "fw.bin".into(),
+            payload.clone(),
+            tx_a,
+            rx_pub_a.subscribe(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let recv_task = tokio::spawn(run_ymodem_recv(
+            sink.clone(),
+            "recv".into(),
+            2,
+            recv_dir.clone(),
+            tx_b,
+            rx_pub_b.subscribe(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        let (r1, r2) = tokio::join!(send_task, recv_task);
+        r1.unwrap();
+        r2.unwrap();
+
+        let saved = fs::read(recv_dir.join("fw.bin")).unwrap();
+        assert_eq!(saved, payload);
+        let events = sink.0.lock().unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.panel_id == "send" && e.payload["state"] == "done"));
+        assert!(events
+            .iter()
+            .any(|e| e.panel_id == "recv" && e.payload["state"] == "done"));
+        let _ = fs::remove_dir_all(&recv_dir);
     }
 }

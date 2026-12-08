@@ -1,13 +1,14 @@
 use crate::config_store::ConfigStore;
 #[cfg(windows)]
 use crate::ToolEvent;
-use crate::{BoxFuture, EventSink, ToolService};
+use crate::{BoxFuture, EventSink, HostUiBridge, ToolService};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -185,13 +186,16 @@ pub async fn run_macro_steps(
 mod win_impl {
     use super::{MacroPerformer, RgbColor};
     use anyhow::Result;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VIRTUAL_KEY,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+        VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -344,6 +348,101 @@ mod win_impl {
         unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
     }
 
+    pub fn is_vk_down(vk: i32) -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn cursor_pos() -> (i32, i32) {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                (pt.x, pt.y)
+            } else {
+                (0, 0)
+            }
+        }
+    }
+
+    /// 后台轮询捕获 Windows 键鼠状态变化，回调标准前端 `InputEventData` JSON
+    pub fn spawn_input_poller<F>(
+        stop: Arc<AtomicBool>,
+        ignore_moves: bool,
+        mut on_event: F,
+    ) where
+        F: FnMut(serde_json::Value) + Send + 'static,
+    {
+        std::thread::spawn(move || {
+            let mut prev = [false; 256];
+            for (vk, slot) in prev.iter_mut().enumerate().take(255).skip(1) {
+                *slot = is_vk_down(vk as i32);
+            }
+            let (mut last_x, mut last_y) = cursor_pos();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (cx, cy) = cursor_pos();
+                if !ignore_moves && (cx != last_x || cy != last_y) {
+                    last_x = cx;
+                    last_y = cy;
+                    on_event(serde_json::json!({
+                        "kind": "mouse",
+                        "action": "move",
+                        "button": "left",
+                        "x": cx,
+                        "y": cy
+                    }));
+                } else {
+                    last_x = cx;
+                    last_y = cy;
+                }
+
+                let ctrl = is_vk_down(0x11);
+                let alt = is_vk_down(0x12);
+                let shift = is_vk_down(0x10);
+                let meta = is_vk_down(0x5B) || is_vk_down(0x5C);
+
+                for (vk, slot) in prev.iter_mut().enumerate().take(255).skip(1) {
+                    // 跳过左右区分修饰键以免与通用 VK_SHIFT/CONTROL/MENU 重复上报
+                    if matches!(vk, 0xA0..=0xA5) {
+                        continue;
+                    }
+                    let down = is_vk_down(vk as i32);
+                    if down == *slot {
+                        continue;
+                    }
+                    *slot = down;
+                    let mouse_btn = match vk {
+                        0x01 => Some("left"),
+                        0x02 => Some("right"),
+                        0x04 => Some("middle"),
+                        _ => None,
+                    };
+                    if let Some(button) = mouse_btn {
+                        on_event(serde_json::json!({
+                            "kind": "mouse",
+                            "action": if down { "down" } else { "up" },
+                            "button": button,
+                            "x": cx,
+                            "y": cy
+                        }));
+                    } else if vk >= 0x08 {
+                        on_event(serde_json::json!({
+                            "kind": "key",
+                            "vk": vk,
+                            "down": down,
+                            "ctrl": ctrl,
+                            "alt": alt,
+                            "shift": shift,
+                            "meta": meta
+                        }));
+                    }
+                }
+            }
+        });
+    }
+
     pub struct Win32MacroPerformer;
 
     impl MacroPerformer for Win32MacroPerformer {
@@ -365,12 +464,36 @@ mod win_impl {
     }
 }
 
-pub struct InputService;
+pub struct InputService {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    sink: Arc<dyn EventSink>,
+    captures: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl InputService {
+    pub fn new(sink: Arc<dyn EventSink>) -> Self {
+        Self {
+            sink,
+            captures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn stop_capture(&self, panel_id: &str) {
+        let mut map = self.captures.lock().await;
+        if panel_id == "*" {
+            for (_, flag) in map.drain() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        } else if let Some(flag) = map.remove(panel_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 impl ToolService for InputService {
     fn invoke<'a>(
         &'a self,
-        _panel_id: &'a str,
+        panel_id: &'a str,
         action: &'a str,
         payload: Value,
     ) -> BoxFuture<'a, Result<Value>> {
@@ -444,11 +567,51 @@ impl ToolService for InputService {
                         Err(anyhow!("键鼠注入仅在 Windows (Tier 1) 平台受支持"))
                     }
                 }
-                "capture:start" | "capture:stop" | "capture:status" => {
-                    Ok(json!({ "capturing": false }))
+                "capture:start" => {
+                    self.stop_capture(panel_id).await;
+                    #[cfg(windows)]
+                    {
+                        let ignore_moves = payload
+                            .get("ignoreMoves")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let sink = self.sink.clone();
+                        let pid = panel_id.to_string();
+                        win_impl::spawn_input_poller(stop.clone(), ignore_moves, move |ev| {
+                            sink.emit(ToolEvent {
+                                tool: "input".into(),
+                                panel_id: pid.clone(),
+                                event_type: "input".into(),
+                                payload: ev,
+                            });
+                        });
+                        self.captures.lock().await.insert(panel_id.to_string(), stop);
+                        Ok(json!({ "ok": true, "capturing": true }))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = payload;
+                        Ok(json!({ "ok": false, "capturing": false, "error": "键鼠捕获仅在 Windows 平台受支持" }))
+                    }
+                }
+                "capture:stop" => {
+                    self.stop_capture(panel_id).await;
+                    Ok(json!({ "ok": true, "capturing": false }))
+                }
+                "capture:status" => {
+                    let active = self.captures.lock().await.contains_key(panel_id);
+                    Ok(json!({ "capturing": active }))
                 }
                 _ => Err(anyhow!("input 服务未知操作: {action}")),
             }
+        })
+    }
+
+    fn dispose<'a>(&'a self, panel_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.stop_capture(panel_id).await;
+            Ok(())
         })
     }
 }
@@ -575,20 +738,80 @@ pub struct MacroService {
     #[cfg_attr(not(windows), allow(dead_code))]
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
+    ui: Arc<dyn HostUiBridge>,
     tracker: Mutex<PressedStateTracker>,
     cancel_flag: Arc<AtomicBool>,
     playing: Arc<AtomicBool>,
+    recording: Arc<AtomicBool>,
+    record_stop: Mutex<Option<Arc<AtomicBool>>>,
+    recorded_steps: Arc<StdMutex<Vec<Value>>>,
 }
 
 impl MacroService {
-    pub fn new(sink: Arc<dyn EventSink>, store: Arc<ConfigStore>) -> Self {
+    pub fn new(
+        sink: Arc<dyn EventSink>,
+        store: Arc<ConfigStore>,
+        ui: Arc<dyn HostUiBridge>,
+    ) -> Self {
         Self {
             sink,
             store,
+            ui,
             tracker: Mutex::new(PressedStateTracker::default()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             playing: Arc::new(AtomicBool::new(false)),
+            recording: Arc::new(AtomicBool::new(false)),
+            record_stop: Mutex::new(None),
+            recorded_steps: Arc::new(StdMutex::new(Vec::new())),
         }
+    }
+
+    async fn stop_recording_inner(&self, panel_id: &str, emit_event: bool) -> Value {
+        if let Some(stop) = self.record_stop.lock().await.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.recording.store(false, Ordering::SeqCst);
+        let steps = self
+            .recorded_steps
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let count = steps.len();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let macro_file = json!({
+            "version": 1,
+            "meta": {
+                "name": format!("录制宏-{now_ms}"),
+                "hotkey": "",
+                "createdAt": now_ms,
+                "updatedAt": now_ms
+            },
+            "steps": steps
+        });
+        #[cfg(windows)]
+        if emit_event && panel_id != "*" {
+            self.sink.emit(ToolEvent {
+                tool: "macro".into(),
+                panel_id: panel_id.to_string(),
+                event_type: "record".into(),
+                payload: json!({
+                    "recording": false,
+                    "count": count,
+                    "macro": macro_file
+                }),
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = (panel_id, emit_event);
+        json!({
+            "ok": true,
+            "recording": false,
+            "count": count,
+            "macro": macro_file
+        })
     }
 }
 
@@ -773,10 +996,162 @@ impl ToolService for MacroService {
                         "releasedButtons": released_buttons
                     }))
                 }
+                "macro:export" => {
+                    let Some(macro_val) = payload.get("macro").cloned() else {
+                        return Ok(json!({ "ok": false, "error": "缺少宏数据" }));
+                    };
+                    let Some(dir) = self.ui.pick_directory("选择宏导出目录").await else {
+                        return Ok(json!({ "ok": false, "canceled": true }));
+                    };
+                    let name = macro_val
+                        .pointer("/meta/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("macro");
+                    let safe: String = name
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                        .take(40)
+                        .collect();
+                    let safe = if safe.is_empty() { "macro".into() } else { safe };
+                    let dst = PathBuf::from(&dir).join(format!("{safe}.json"));
+                    let serialized = serde_json::to_string_pretty(&macro_val)?;
+                    tokio::fs::write(&dst, serialized).await?;
+                    Ok(json!({ "ok": true, "path": dst.to_string_lossy() }))
+                }
+                "macro:import" => {
+                    let Some(path) = self
+                        .ui
+                        .pick_file("选择要导入的宏文件", vec![("Macro JSON".into(), vec!["json".into()])])
+                        .await
+                    else {
+                        return Ok(json!({ "ok": false, "canceled": true }));
+                    };
+                    let raw = tokio::fs::read_to_string(&path).await?;
+                    let mut parsed: Value = serde_json::from_str(&raw)
+                        .map_err(|e| anyhow!("宏 JSON 解析失败: {e}"))?;
+                    if !parsed.get("steps").and_then(Value::as_array).is_some() {
+                        return Ok(json!({ "ok": false, "error": "无效的宏文件格式（缺少 steps 数组）" }));
+                    }
+                    let fallback_name = PathBuf::from(&path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "imported-macro".into());
+                    if parsed.get("meta").and_then(Value::as_object).is_none() {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        parsed["meta"] = json!({
+                            "name": fallback_name,
+                            "hotkey": "",
+                            "createdAt": now,
+                            "updatedAt": now
+                        });
+                    }
+                    let name = parsed
+                        .pointer("/meta/name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&fallback_name)
+                        .to_string();
+                    let safe: String = name
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                        .take(40)
+                        .collect();
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let filename = format!("{safe}-{ts}.json");
+                    let mut list = self
+                        .store
+                        .get_section("macros", json!([]))
+                        .await
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    list.push(json!({ "filename": filename, "macro": parsed.clone() }));
+                    self.store.set_section("macros", Value::Array(list)).await?;
+                    Ok(json!({ "ok": true, "filename": filename, "macro": parsed }))
+                }
+                "record:start" => {
+                    if self.recording.swap(true, Ordering::SeqCst) {
+                        return Ok(json!({ "ok": true, "recording": true }));
+                    }
+                    #[cfg(windows)]
+                    {
+                        let settings = self.store.get_section("macroSettings", Value::Null).await;
+                        let ignore_moves = settings
+                            .get("ignoreMoves")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if let Ok(mut g) = self.recorded_steps.lock() {
+                            g.clear();
+                        }
+                        let stop = Arc::new(AtomicBool::new(false));
+                        *self.record_stop.lock().await = Some(stop.clone());
+                        let steps_buf = self.recorded_steps.clone();
+                        let sink = self.sink.clone();
+                        let pid = panel_id.to_string();
+                        let mut last_ts = Instant::now();
+                        let mut seq = 0u64;
+                        win_impl::spawn_input_poller(stop, ignore_moves, move |data| {
+                            let delay_ms = last_ts.elapsed().as_millis().min(60_000) as u64;
+                            last_ts = Instant::now();
+                            seq += 1;
+                            let step = json!({
+                                "id": format!("rec-{seq}"),
+                                "segment": "default",
+                                "enabled": true,
+                                "type": "input",
+                                "delayMs": delay_ms,
+                                "data": data
+                            });
+                            let count = if let Ok(mut g) = steps_buf.lock() {
+                                g.push(step);
+                                g.len()
+                            } else {
+                                0
+                            };
+                            sink.emit(ToolEvent {
+                                tool: "macro".into(),
+                                panel_id: pid.clone(),
+                                event_type: "record".into(),
+                                payload: json!({
+                                    "recording": true,
+                                    "count": count
+                                }),
+                            });
+                        });
+                        Ok(json!({ "ok": true, "recording": true }))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.recording.store(false, Ordering::SeqCst);
+                        Ok(json!({
+                            "ok": false,
+                            "recording": false,
+                            "error": "宏录制仅在 Windows (Tier 1) 平台受支持"
+                        }))
+                    }
+                }
+                "record:stop" => Ok(self.stop_recording_inner(panel_id, true).await),
                 "play:status" => Ok(json!({ "playing": self.playing.load(Ordering::Relaxed) })),
-                "record:status" => Ok(json!({ "recording": false })),
-                _ => Ok(json!({ "ok": true })),
+                "record:status" => Ok(json!({ "recording": self.recording.load(Ordering::Relaxed) })),
+                _ => Err(anyhow!("macro 服务未知操作: {action}")),
             }
+        })
+    }
+
+    fn dispose<'a>(&'a self, panel_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.cancel_flag.store(true, Ordering::Relaxed);
+            self.playing.store(false, Ordering::SeqCst);
+            if self.recording.load(Ordering::Relaxed) {
+                let _ = self.stop_recording_inner(panel_id, false).await;
+            }
+            Ok(())
         })
     }
 }
@@ -860,7 +1235,11 @@ mod tests {
                 .as_nanos()
         ));
         let store = Arc::new(ConfigStore::new(tmp.clone()));
-        let svc = MacroService::new(Arc::new(NoopSink), store);
+        let svc = MacroService::new(
+            Arc::new(NoopSink),
+            store,
+            Arc::new(crate::NoopHostUiBridge),
+        );
 
         let initial = svc.invoke("m1", "macro:list", Value::Null).await.unwrap();
         assert!(initial.is_array());
