@@ -11,8 +11,12 @@ use devkit_core::log_index::IndexedLogFile;
 use devkit_core::logtext::tx_audit_line;
 use devkit_core::terminal_stream::OutputWindow;
 use devkit_core::transfer::{
-    build_ymodem_block, build_ymodem_header_block, verify_ymodem_block, ACK, CAN, CRC_REQ, EOT,
-    NAK, SOH, STX,
+    build_ymodem_block, build_ymodem_header_block, build_zmodem_bin_header,
+    build_zmodem_cancel_seq, build_zmodem_hex_header, build_zmodem_subpacket, crc16_xmodem,
+    crc16_xmodem_update, crc32_zmodem, crc32_zmodem_with_end, verify_ymodem_block, ZmodemHeader,
+    ACK, CAN, CRC_REQ, EOT, NAK, SOH, STX, ZACK, ZBIN, ZBIN32, ZCAN, ZCRCE, ZCRCG, ZCRCQ, ZCRCW,
+    ZDATA, ZDLE, ZEOF, ZFILE, ZFIN, ZHEX, ZMODEM_CANFC32, ZMODEM_CANFDX, ZMODEM_CANOVIO, ZNAK,
+    ZPAD, ZRINIT, ZRPOS, ZRQINIT, ZRUB0, ZRUB1, ZSINIT, ZSKIP,
 };
 use devkit_core::vtguard::VtGuard;
 use devkit_plugins::bridge::{
@@ -267,15 +271,66 @@ impl SerialService {
 
     fn default_config() -> Value {
         json!({
-            "path": "",
-            "baudRate": 115200,
-            "dataBits": 8,
-            "parity": "none",
-            "stopBits": 1,
-            "rtscts": false,
-            "encoding": "utf8",
-            "presets": []
+            "last": {
+                "path": "",
+                "baudRate": 115200,
+                "dataBits": 8,
+                "stopBits": 1,
+                "parity": "none",
+                "rtscts": false
+            },
+            "sessions": [],
+            "termFont": "Consolas",
+            "termFontSize": 13,
+            "xferProtocol": "ymodem",
+            "logDir": "",
+            "autoLog": true,
+            "showTime": false,
+            "sidebarWidth": 210,
+            "sidebarHidden": false,
+            "encoding": "utf8"
         })
+    }
+
+    fn normalize_config(mut cfg: Value) -> Value {
+        if !cfg.is_object() {
+            return Self::default_config();
+        }
+        let defaults = Self::default_config();
+        let obj = cfg.as_object_mut().unwrap();
+
+        // 兼容旧扁平配置：把顶层 path/baudRate 等字段迁移进 `last`
+        if !obj.get("last").is_some_and(Value::is_object) {
+            let last = json!({
+                "path": obj.get("path").and_then(Value::as_str).unwrap_or(""),
+                "baudRate": obj.get("baudRate").and_then(Value::as_u64).unwrap_or(115200),
+                "dataBits": obj.get("dataBits").and_then(Value::as_u64).unwrap_or(8),
+                "stopBits": obj.get("stopBits").and_then(Value::as_u64).unwrap_or(1),
+                "parity": obj.get("parity").and_then(Value::as_str).unwrap_or("none"),
+                "rtscts": obj.get("rtscts").and_then(Value::as_bool).unwrap_or(false)
+            });
+            obj.insert("last".into(), last);
+        }
+
+        // 兼容旧字段 `presets` -> `sessions`，并确保 `sessions` 恒为数组
+        if !obj.get("sessions").is_some_and(Value::is_array) {
+            let migrated = obj
+                .get("presets")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            obj.insert("sessions".into(), Value::Array(migrated));
+        }
+        obj.remove("presets");
+
+        if let Some(def_map) = defaults.as_object() {
+            for (k, v) in def_map {
+                if !obj.contains_key(k) {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        cfg
     }
 
     async fn open_port(&self, panel_id: &str, payload: Value) -> Result<Value> {
@@ -746,10 +801,11 @@ impl ToolService for SerialService {
             match action {
                 "list" => Ok(Value::Array(Self::list_ports())),
                 "attach" => {
-                    let config = self
+                    let raw_config = self
                         .store
                         .get_section("serial", Self::default_config())
                         .await;
+                    let config = Self::normalize_config(raw_config);
                     let open = self.sessions.lock().await.contains_key(panel_id);
                     Ok(json!({
                         "config": config,
@@ -758,8 +814,9 @@ impl ToolService for SerialService {
                     }))
                 }
                 "config:set" => {
-                    self.store.set_section("serial", payload.clone()).await?;
-                    Ok(payload)
+                    let normalized = Self::normalize_config(payload);
+                    self.store.set_section("serial", normalized.clone()).await?;
+                    Ok(normalized)
                 }
                 "open" => self.open_port(panel_id, payload).await,
                 "close" => {
@@ -1074,13 +1131,36 @@ impl ToolService for SerialService {
                         .store
                         .get_section("serialLogRetention", json!({ "enabled": true, "months": 12 }))
                         .await;
-                    Ok(saved)
+                    let enabled = saved
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let months = saved
+                        .get("months")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(12)
+                        .clamp(1, 120);
+                    Ok(json!({
+                        "settings": { "enabled": enabled, "months": months },
+                        "enabled": enabled,
+                        "months": months
+                    }))
                 }
                 "log:retention:set" => {
+                    let enabled = payload
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let months = payload
+                        .get("months")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(12)
+                        .clamp(1, 120);
+                    let settings = json!({ "enabled": enabled, "months": months });
                     self.store
-                        .set_section("serialLogRetention", payload.clone())
+                        .set_section("serialLogRetention", settings.clone())
                         .await?;
-                    Ok(payload)
+                    Ok(json!({ "ok": true, "settings": settings }))
                 }
                 "file:pick" => {
                     if let Some(path) = self
@@ -1117,7 +1197,6 @@ impl ToolService for SerialService {
                         .and_then(|n| n.to_str())
                         .unwrap_or("firmware.bin")
                         .to_string();
-                    let total = data.len() as u64;
                     let (tx_queue, transfer_cancel, connection_id) = {
                         let map = self.sessions.lock().await;
                         let Some(s) = map.get(panel_id) else {
@@ -1125,39 +1204,39 @@ impl ToolService for SerialService {
                         };
                         (s.tx_queue.clone(), s.transfer_cancel.clone(), s.connection_id)
                     };
-                    if protocol != "ymodem" {
-                        self.sink.emit(ToolEvent {
-                            tool: "serial".into(),
-                            panel_id: panel_id.to_string(),
-                            event_type: "transfer".into(),
-                            payload: json!({
-                                "state": "error",
-                                "protocol": protocol,
-                                "dir": "send",
-                                "name": filename,
-                                "bytes": 0,
-                                "total": total,
-                                "error": "当前版本串口文件传输仅支持 YMODEM 协议，请切换为 YMODEM 后重试"
-                            }),
-                        });
-                        return Ok(json!({ "ok": false, "error": "暂仅支持 YMODEM 协议" }));
+                    if protocol != "ymodem" && protocol != "zmodem" {
+                        return Err(anyhow!("不支持的传输协议: {protocol}"));
                     }
                     transfer_cancel.store(false, Ordering::Relaxed);
                     let rx_sub = self.stream_hub.lock().await.rx_publisher().subscribe();
                     let sink = self.sink.clone();
                     let pid = panel_id.to_string();
                     tokio::spawn(async move {
-                        run_ymodem_send(
-                            sink,
-                            pid,
-                            connection_id,
-                            filename,
-                            data,
-                            tx_queue,
-                            rx_sub,
-                            transfer_cancel,
-                        )
-                        .await;
+                        if protocol == "zmodem" {
+                            run_zmodem_send(
+                                sink,
+                                pid,
+                                connection_id,
+                                filename,
+                                data,
+                                tx_queue,
+                                rx_sub,
+                                transfer_cancel,
+                            )
+                            .await;
+                        } else {
+                            run_ymodem_send(
+                                sink,
+                                pid,
+                                connection_id,
+                                filename,
+                                data,
+                                tx_queue,
+                                rx_sub,
+                                transfer_cancel,
+                            )
+                            .await;
+                        }
                     });
                     Ok(json!({ "ok": true }))
                 }
@@ -1182,38 +1261,37 @@ impl ToolService for SerialService {
                         };
                         (s.tx_queue.clone(), s.transfer_cancel.clone(), s.connection_id)
                     };
-                    if protocol != "ymodem" {
-                        self.sink.emit(ToolEvent {
-                            tool: "serial".into(),
-                            panel_id: panel_id.to_string(),
-                            event_type: "transfer".into(),
-                            payload: json!({
-                                "state": "error",
-                                "protocol": protocol,
-                                "dir": "recv",
-                                "name": "",
-                                "bytes": 0,
-                                "total": 0,
-                                "error": "当前版本串口文件传输仅支持 YMODEM 协议，请切换为 YMODEM 后重试"
-                            }),
-                        });
-                        return Ok(json!({ "ok": false, "error": "暂仅支持 YMODEM 协议" }));
+                    if protocol != "ymodem" && protocol != "zmodem" {
+                        return Err(anyhow!("不支持的传输协议: {protocol}"));
                     }
                     transfer_cancel.store(false, Ordering::Relaxed);
                     let rx_sub = self.stream_hub.lock().await.rx_publisher().subscribe();
                     let sink = self.sink.clone();
                     let pid = panel_id.to_string();
                     tokio::spawn(async move {
-                        run_ymodem_recv(
-                            sink,
-                            pid,
-                            connection_id,
-                            PathBuf::from(dir_path),
-                            tx_queue,
-                            rx_sub,
-                            transfer_cancel,
-                        )
-                        .await;
+                        if protocol == "zmodem" {
+                            run_zmodem_recv(
+                                sink,
+                                pid,
+                                connection_id,
+                                PathBuf::from(dir_path),
+                                tx_queue,
+                                rx_sub,
+                                transfer_cancel,
+                            )
+                            .await;
+                        } else {
+                            run_ymodem_recv(
+                                sink,
+                                pid,
+                                connection_id,
+                                PathBuf::from(dir_path),
+                                tx_queue,
+                                rx_sub,
+                                transfer_cancel,
+                            )
+                            .await;
+                        }
                     });
                     Ok(json!({ "ok": true }))
                 }
@@ -1433,9 +1511,10 @@ async fn send_serial_raw(tx_queue: &std_mpsc::Sender<TxPacket>, bytes: Vec<u8>) 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_transfer_evt(
+fn emit_transfer_evt_proto(
     sink: &Arc<dyn EventSink>,
     panel_id: &str,
+    protocol: &str,
     state: &str,
     dir: &str,
     name: &str,
@@ -1445,7 +1524,7 @@ fn emit_transfer_evt(
 ) {
     let mut payload = json!({
         "state": state,
-        "protocol": "ymodem",
+        "protocol": protocol,
         "dir": dir,
         "name": name,
         "bytes": bytes,
@@ -1460,6 +1539,20 @@ fn emit_transfer_evt(
         event_type: "transfer".into(),
         payload,
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_transfer_evt(
+    sink: &Arc<dyn EventSink>,
+    panel_id: &str,
+    state: &str,
+    dir: &str,
+    name: &str,
+    bytes: u64,
+    total: u64,
+    error: Option<String>,
+) {
+    emit_transfer_evt_proto(sink, panel_id, "ymodem", state, dir, name, bytes, total, error);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1827,6 +1920,744 @@ async fn run_ymodem_recv(
     }
 }
 
+enum ZdleByte {
+    Data(u8),
+    FrameEnd(u8),
+    CanAbort,
+}
+
+async fn read_zdle_byte(
+    reader: &mut YmodemRxReader,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Option<ZdleByte>> {
+    let deadline = Instant::now() + timeout;
+    let mut can_count = 0u8;
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(None);
+        };
+        let Some(b) = reader.read_byte(rem, cancel).await? else {
+            return Ok(None);
+        };
+        // 忽略软件流控 XON/XOFF
+        if b == 0x11 || b == 0x13 || b == 0x91 || b == 0x93 {
+            continue;
+        }
+        if b != ZDLE {
+            return Ok(Some(ZdleByte::Data(b)));
+        }
+        can_count += 1;
+        loop {
+            let Some(rem2) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            let Some(next) = reader.read_byte(rem2, cancel).await? else {
+                return Ok(None);
+            };
+            if next == ZDLE {
+                can_count += 1;
+                if can_count >= 5 {
+                    return Ok(Some(ZdleByte::CanAbort));
+                }
+                continue;
+            }
+            if next == 0x11 || next == 0x13 || next == 0x91 || next == 0x93 {
+                continue;
+            }
+            return match next {
+                ZCRCE | ZCRCG | ZCRCQ | ZCRCW => Ok(Some(ZdleByte::FrameEnd(next))),
+                ZRUB0 => Ok(Some(ZdleByte::Data(0x7F))),
+                ZRUB1 => Ok(Some(ZdleByte::Data(0xFF))),
+                other => Ok(Some(ZdleByte::Data(other ^ 0x40))),
+            };
+        }
+    }
+}
+
+async fn read_zmodem_header(
+    reader: &mut YmodemRxReader,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Option<ZmodemHeader>> {
+    let deadline = Instant::now() + timeout;
+    let mut can_count = 0u8;
+    let mut saw_zpad = false;
+
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(None);
+        };
+        let Some(b) = reader.read_byte(rem, cancel).await? else {
+            return Ok(None);
+        };
+        if b == ZPAD {
+            saw_zpad = true;
+            can_count = 0;
+            continue;
+        }
+        if b == ZDLE {
+            can_count += 1;
+            if can_count >= 5 {
+                return Ok(Some(ZmodemHeader {
+                    frame_type: ZCAN,
+                    data: [0; 4],
+                    use_crc32: false,
+                }));
+            }
+            if !saw_zpad {
+                continue;
+            }
+            let Some(rem2) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            let Some(kind) = reader.read_byte(rem2, cancel).await? else {
+                return Ok(None);
+            };
+            if kind == ZDLE {
+                can_count += 1;
+                if can_count >= 5 {
+                    return Ok(Some(ZmodemHeader {
+                        frame_type: ZCAN,
+                        data: [0; 4],
+                        use_crc32: false,
+                    }));
+                }
+                continue;
+            }
+            saw_zpad = false;
+            can_count = 0;
+
+            match kind {
+                ZHEX => {
+                    let Some(rem3) = deadline.checked_duration_since(Instant::now()) else {
+                        return Ok(None);
+                    };
+                    let Some(hex_bytes) = reader.read_exact(14, rem3, cancel).await? else {
+                        return Ok(None);
+                    };
+                    let hex_str = String::from_utf8_lossy(&hex_bytes);
+                    let mut raw = [0u8; 7];
+                    let mut ok = true;
+                    for i in 0..7 {
+                        if let Ok(v) = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16) {
+                            raw[i] = v;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let got_crc = u16::from_be_bytes([raw[5], raw[6]]);
+                    if got_crc != crc16_xmodem(&raw[..5]) {
+                        continue;
+                    }
+                    return Ok(Some(ZmodemHeader {
+                        frame_type: raw[0],
+                        data: [raw[1], raw[2], raw[3], raw[4]],
+                        use_crc32: false,
+                    }));
+                }
+                ZBIN => {
+                    let mut raw = [0u8; 7];
+                    let mut ok = true;
+                    for slot in &mut raw {
+                        let Some(rem3) = deadline.checked_duration_since(Instant::now()) else {
+                            return Ok(None);
+                        };
+                        match read_zdle_byte(reader, rem3, cancel).await? {
+                            Some(ZdleByte::Data(v)) => *slot = v,
+                            Some(ZdleByte::CanAbort) => {
+                                return Ok(Some(ZmodemHeader {
+                                    frame_type: ZCAN,
+                                    data: [0; 4],
+                                    use_crc32: false,
+                                }));
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let got_crc = u16::from_be_bytes([raw[5], raw[6]]);
+                    if got_crc != crc16_xmodem(&raw[..5]) {
+                        continue;
+                    }
+                    return Ok(Some(ZmodemHeader {
+                        frame_type: raw[0],
+                        data: [raw[1], raw[2], raw[3], raw[4]],
+                        use_crc32: false,
+                    }));
+                }
+                ZBIN32 => {
+                    let mut raw = [0u8; 9];
+                    let mut ok = true;
+                    for slot in &mut raw {
+                        let Some(rem3) = deadline.checked_duration_since(Instant::now()) else {
+                            return Ok(None);
+                        };
+                        match read_zdle_byte(reader, rem3, cancel).await? {
+                            Some(ZdleByte::Data(v)) => *slot = v,
+                            Some(ZdleByte::CanAbort) => {
+                                return Ok(Some(ZmodemHeader {
+                                    frame_type: ZCAN,
+                                    data: [0; 4],
+                                    use_crc32: true,
+                                }));
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let got_crc = u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]);
+                    if got_crc != crc32_zmodem(&raw[..5]) {
+                        continue;
+                    }
+                    return Ok(Some(ZmodemHeader {
+                        frame_type: raw[0],
+                        data: [raw[1], raw[2], raw[3], raw[4]],
+                        use_crc32: true,
+                    }));
+                }
+                _ => {}
+            }
+        } else {
+            saw_zpad = false;
+            can_count = 0;
+        }
+    }
+}
+
+async fn read_zmodem_subpacket(
+    reader: &mut YmodemRxReader,
+    use_crc32: bool,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(Vec<u8>, u8)> {
+    let deadline = Instant::now() + timeout;
+    let mut data = Vec::with_capacity(1024);
+    let frame_end = loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(anyhow!("ZMODEM 子包读取超时"));
+        };
+        match read_zdle_byte(reader, rem, cancel).await? {
+            Some(ZdleByte::Data(b)) => {
+                if data.len() > 65536 {
+                    return Err(anyhow!("ZMODEM 子包超过长度上限"));
+                }
+                data.push(b);
+            }
+            Some(ZdleByte::FrameEnd(end)) => break end,
+            Some(ZdleByte::CanAbort) => return Err(anyhow!("对端取消传输")),
+            None => return Err(anyhow!("ZMODEM 子包读取超时")),
+        }
+    };
+
+    if use_crc32 {
+        let mut crc_bytes = [0u8; 4];
+        for slot in &mut crc_bytes {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(anyhow!("ZMODEM CRC-32 读取超时"));
+            };
+            match read_zdle_byte(reader, rem, cancel).await? {
+                Some(ZdleByte::Data(b)) => *slot = b,
+                Some(ZdleByte::CanAbort) => return Err(anyhow!("对端取消传输")),
+                _ => return Err(anyhow!("ZMODEM CRC-32 帧截断")),
+            }
+        }
+        let got = u32::from_le_bytes(crc_bytes);
+        let calc = crc32_zmodem_with_end(&data, frame_end);
+        if got != calc {
+            return Err(anyhow!("ZMODEM CRC-32 校验失败"));
+        }
+    } else {
+        let mut crc_bytes = [0u8; 2];
+        for slot in &mut crc_bytes {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(anyhow!("ZMODEM CRC-16 读取超时"));
+            };
+            match read_zdle_byte(reader, rem, cancel).await? {
+                Some(ZdleByte::Data(b)) => *slot = b,
+                Some(ZdleByte::CanAbort) => return Err(anyhow!("对端取消传输")),
+                _ => return Err(anyhow!("ZMODEM CRC-16 帧截断")),
+            }
+        }
+        let got = u16::from_be_bytes(crc_bytes);
+        let calc = crc16_xmodem_update(crc16_xmodem(&data), &[frame_end]);
+        if got != calc {
+            return Err(anyhow!("ZMODEM CRC-16 校验失败"));
+        }
+    }
+    Ok((data, frame_end))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_zmodem_send(
+    sink: Arc<dyn EventSink>,
+    panel_id: String,
+    connection_id: u64,
+    filename: String,
+    data: Vec<u8>,
+    tx_queue: std_mpsc::Sender<TxPacket>,
+    rx_sub: tokio::sync::broadcast::Receiver<StreamDataEvent>,
+    cancel: Arc<AtomicBool>,
+) {
+    let total = data.len() as u64;
+    emit_transfer_evt_proto(
+        &sink,
+        &panel_id,
+        "zmodem",
+        "start",
+        "send",
+        &filename,
+        0,
+        total,
+        None,
+    );
+    let mut reader = YmodemRxReader::new(panel_id.clone(), connection_id, rx_sub);
+
+    let res: Result<()> = async {
+        // 1. 发送 ZRQINIT 并等待接收端（如 rz）返回 ZRINIT
+        let zrqinit = build_zmodem_hex_header(ZRQINIT, [0, 0, 0, 0]);
+        let mut peer_crc32 = false;
+        let mut got_rinit = false;
+        for _ in 0..15 {
+            send_serial_raw(&tx_queue, zrqinit.clone()).await?;
+            if let Some(hdr) =
+                read_zmodem_header(&mut reader, Duration::from_secs(2), &cancel).await?
+            {
+                match hdr.frame_type {
+                    ZRINIT => {
+                        peer_crc32 = hdr.supports_crc32();
+                        got_rinit = true;
+                        break;
+                    }
+                    ZCAN => return Err(anyhow!("对端取消传输")),
+                    _ => {}
+                }
+            }
+        }
+        if !got_rinit {
+            return Err(anyhow!("等待 ZMODEM 接收端（ZRINIT）超时"));
+        }
+
+        // 2. 发送 ZFILE + 文件信息子包（filename\0size 0 0 0 1 size\0）
+        let mut file_info = Vec::new();
+        file_info.extend_from_slice(filename.as_bytes());
+        file_info.push(0);
+        file_info.extend_from_slice(format!("{total} 0 0 0 1 {total}").as_bytes());
+        file_info.push(0);
+
+        let mut start_offset: usize = 0;
+        let mut accepted = false;
+        for _ in 0..5 {
+            let mut pkt = build_zmodem_bin_header(ZFILE, [0, 0, 0, 0], peer_crc32);
+            pkt.extend_from_slice(&build_zmodem_subpacket(&file_info, ZCRCW, peer_crc32));
+            send_serial_raw(&tx_queue, pkt).await?;
+
+            if let Some(hdr) =
+                read_zmodem_header(&mut reader, Duration::from_secs(5), &cancel).await?
+            {
+                match hdr.frame_type {
+                    ZRPOS => {
+                        start_offset = (hdr.position() as usize).min(data.len());
+                        accepted = true;
+                        break;
+                    }
+                    ZSKIP => return Err(anyhow!("对端拒绝了文件（ZSKIP）")),
+                    ZCAN => return Err(anyhow!("对端取消传输")),
+                    ZRINIT => continue,
+                    _ => {}
+                }
+            }
+        }
+        if !accepted {
+            return Err(anyhow!("等待 ZMODEM 文件确认（ZRPOS）超时"));
+        }
+
+        // 3. 发送 ZDATA + 分块数据子包（每块 1024B，支持断点续传/重传）
+        let mut offset = start_offset;
+        let mut retries = 0u8;
+        while offset < data.len() {
+            let zdata =
+                build_zmodem_bin_header(ZDATA, (offset as u32).to_le_bytes(), peer_crc32);
+            send_serial_raw(&tx_queue, zdata).await?;
+
+            while offset < data.len() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(anyhow!("CANCELLED"));
+                }
+                let end = (offset + 1024).min(data.len());
+                let is_last = end >= data.len();
+                let frame_end = if is_last { ZCRCE } else { ZCRCG };
+                let sub = build_zmodem_subpacket(&data[offset..end], frame_end, peer_crc32);
+                send_serial_raw(&tx_queue, sub).await?;
+                offset = end;
+                emit_transfer_evt_proto(
+                    &sink,
+                    &panel_id,
+                    "zmodem",
+                    "progress",
+                    "send",
+                    &filename,
+                    offset as u64,
+                    total,
+                    None,
+                );
+            }
+
+            // 4. 发送 ZEOF，等待接收端返回 ZRINIT（或 ZRPOS 要求重传）
+            let zeof =
+                build_zmodem_hex_header(ZEOF, (data.len() as u32).to_le_bytes());
+            send_serial_raw(&tx_queue, zeof).await?;
+
+            match read_zmodem_header(&mut reader, Duration::from_secs(10), &cancel).await? {
+                Some(hdr) if hdr.frame_type == ZRINIT => break,
+                Some(hdr) if hdr.frame_type == ZRPOS => {
+                    retries += 1;
+                    if retries >= 8 {
+                        return Err(anyhow!("ZMODEM 重传次数过多"));
+                    }
+                    offset = (hdr.position() as usize).min(data.len());
+                }
+                Some(hdr) if hdr.frame_type == ZCAN => return Err(anyhow!("对端取消传输")),
+                _ => return Err(anyhow!("等待 ZMODEM 文件结束确认（ZRINIT）超时")),
+            }
+        }
+
+        // 空文件场景仍需发 ZEOF -> 等 ZRINIT
+        if data.is_empty() {
+            let zeof = build_zmodem_hex_header(ZEOF, 0u32.to_le_bytes());
+            send_serial_raw(&tx_queue, zeof).await?;
+            let _ = read_zmodem_header(&mut reader, Duration::from_secs(5), &cancel).await?;
+        }
+
+        // 5. 发送 ZFIN -> 等对端 ZFIN -> 发 "OO"
+        let zfin = build_zmodem_hex_header(ZFIN, [0, 0, 0, 0]);
+        send_serial_raw(&tx_queue, zfin).await?;
+        if let Some(hdr) =
+            read_zmodem_header(&mut reader, Duration::from_secs(5), &cancel).await?
+        {
+            if hdr.frame_type == ZFIN {
+                let _ = send_serial_raw(&tx_queue, b"OO".to_vec()).await;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match res {
+        Ok(()) => emit_transfer_evt_proto(
+            &sink,
+            &panel_id,
+            "zmodem",
+            "done",
+            "send",
+            &filename,
+            total,
+            total,
+            None,
+        ),
+        Err(e) if e.to_string() == "CANCELLED" => {
+            let _ = send_serial_raw(&tx_queue, build_zmodem_cancel_seq()).await;
+            emit_transfer_evt_proto(
+                &sink,
+                &panel_id,
+                "zmodem",
+                "cancel",
+                "send",
+                &filename,
+                0,
+                total,
+                None,
+            );
+        }
+        Err(e) => {
+            let _ = send_serial_raw(&tx_queue, build_zmodem_cancel_seq()).await;
+            emit_transfer_evt_proto(
+                &sink,
+                &panel_id,
+                "zmodem",
+                "error",
+                "send",
+                &filename,
+                0,
+                total,
+                Some(e.to_string()),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_zmodem_recv(
+    sink: Arc<dyn EventSink>,
+    panel_id: String,
+    connection_id: u64,
+    dir: PathBuf,
+    tx_queue: std_mpsc::Sender<TxPacket>,
+    rx_sub: tokio::sync::broadcast::Receiver<StreamDataEvent>,
+    cancel: Arc<AtomicBool>,
+) {
+    emit_transfer_evt_proto(&sink, &panel_id, "zmodem", "start", "recv", "", 0, 0, None);
+    let mut reader = YmodemRxReader::new(panel_id.clone(), connection_id, rx_sub);
+    let zrinit_frame = build_zmodem_hex_header(
+        ZRINIT,
+        [0, 0, 0, ZMODEM_CANFDX | ZMODEM_CANOVIO | ZMODEM_CANFC32],
+    );
+    let mut last_name = String::new();
+    let mut last_total = 0u64;
+
+    let res: Result<(String, u64)> = async {
+        // 先广播一次 ZRINIT（兼容对端已先启动 sz 或等待 ZRINIT 的场景）
+        send_serial_raw(&tx_queue, zrinit_frame.clone()).await?;
+        let mut received_files: Vec<(String, u64)> = Vec::new();
+        let mut idle_polls = 0u8;
+
+        loop {
+            let Some(hdr) =
+                read_zmodem_header(&mut reader, Duration::from_secs(2), &cancel).await?
+            else {
+                idle_polls += 1;
+                if idle_polls >= 15 {
+                    return Err(anyhow!("等待 ZMODEM 发送端（sz）超时"));
+                }
+                send_serial_raw(&tx_queue, zrinit_frame.clone()).await?;
+                continue;
+            };
+            idle_polls = 0;
+
+            match hdr.frame_type {
+                ZRQINIT => {
+                    send_serial_raw(&tx_queue, zrinit_frame.clone()).await?;
+                }
+                ZSINIT => {
+                    let _ = read_zmodem_subpacket(
+                        &mut reader,
+                        hdr.use_crc32,
+                        Duration::from_secs(5),
+                        &cancel,
+                    )
+                    .await;
+                    let zack = build_zmodem_hex_header(ZACK, [0, 0, 0, 0]);
+                    send_serial_raw(&tx_queue, zack).await?;
+                }
+                ZFILE => {
+                    let (info_bytes, _end) = read_zmodem_subpacket(
+                        &mut reader,
+                        hdr.use_crc32,
+                        Duration::from_secs(5),
+                        &cancel,
+                    )
+                    .await?;
+                    let (filename, declared_size) = parse_ymodem_header(&info_bytes);
+                    if filename.is_empty() {
+                        let skip = build_zmodem_hex_header(ZSKIP, [0, 0, 0, 0]);
+                        send_serial_raw(&tx_queue, skip).await?;
+                        continue;
+                    }
+                    last_name = filename.clone();
+                    last_total = declared_size.unwrap_or(0);
+                    emit_transfer_evt_proto(
+                        &sink,
+                        &panel_id,
+                        "zmodem",
+                        "start",
+                        "recv",
+                        &filename,
+                        0,
+                        last_total,
+                        None,
+                    );
+
+                    let mut file_buf: Vec<u8> = Vec::new();
+                    let mut pos: u32 = 0;
+                    send_serial_raw(
+                        &tx_queue,
+                        build_zmodem_hex_header(ZRPOS, pos.to_le_bytes()),
+                    )
+                    .await?;
+
+                    // 接收 ZDATA + 子包直到 ZEOF
+                    loop {
+                        let Some(dhdr) = read_zmodem_header(
+                            &mut reader,
+                            Duration::from_secs(10),
+                            &cancel,
+                        )
+                        .await?
+                        else {
+                            send_serial_raw(
+                                &tx_queue,
+                                build_zmodem_hex_header(ZRPOS, pos.to_le_bytes()),
+                            )
+                            .await?;
+                            continue;
+                        };
+                        match dhdr.frame_type {
+                            ZDATA => {
+                                let data_pos = dhdr.position();
+                                if data_pos != pos {
+                                    send_serial_raw(
+                                        &tx_queue,
+                                        build_zmodem_hex_header(ZRPOS, pos.to_le_bytes()),
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                                loop {
+                                    match read_zmodem_subpacket(
+                                        &mut reader,
+                                        dhdr.use_crc32,
+                                        Duration::from_secs(10),
+                                        &cancel,
+                                    )
+                                    .await
+                                    {
+                                        Ok((chunk, end)) => {
+                                            file_buf.extend_from_slice(&chunk);
+                                            pos = file_buf.len() as u32;
+                                            let shown = declared_size
+                                                .map(|t| u64::from(pos).min(t))
+                                                .unwrap_or(u64::from(pos));
+                                            emit_transfer_evt_proto(
+                                                &sink,
+                                                &panel_id,
+                                                "zmodem",
+                                                "progress",
+                                                "recv",
+                                                &filename,
+                                                shown,
+                                                last_total.max(shown),
+                                                None,
+                                            );
+                                            if end == ZCRCQ || end == ZCRCW {
+                                                let zack = build_zmodem_hex_header(
+                                                    ZACK,
+                                                    pos.to_le_bytes(),
+                                                );
+                                                send_serial_raw(&tx_queue, zack).await?;
+                                            }
+                                            if end == ZCRCE || end == ZCRCW {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) if e.to_string() == "CANCELLED" => return Err(e),
+                                        Err(_) => {
+                                            send_serial_raw(
+                                                &tx_queue,
+                                                build_zmodem_hex_header(ZRPOS, pos.to_le_bytes()),
+                                            )
+                                            .await?;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            ZEOF => {
+                                let eof_pos = dhdr.position();
+                                if eof_pos != pos {
+                                    send_serial_raw(
+                                        &tx_queue,
+                                        build_zmodem_hex_header(ZRPOS, pos.to_le_bytes()),
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                                if let Some(sz) = declared_size {
+                                    if (file_buf.len() as u64) > sz {
+                                        file_buf.truncate(sz as usize);
+                                    }
+                                }
+                                let final_len = file_buf.len() as u64;
+                                tokio::fs::write(dir.join(&filename), &file_buf).await?;
+                                received_files.push((filename.clone(), final_len));
+                                // 告知发送端本文件已完成，准备下一文件或 ZFIN
+                                send_serial_raw(&tx_queue, zrinit_frame.clone()).await?;
+                                break;
+                            }
+                            ZCAN => return Err(anyhow!("对端取消传输")),
+                            _ => {}
+                        }
+                    }
+                }
+                ZFIN => {
+                    let zfin = build_zmodem_hex_header(ZFIN, [0, 0, 0, 0]);
+                    send_serial_raw(&tx_queue, zfin).await?;
+                    // 读取对端发来的 "OO"（尽力而为）
+                    let _ = reader.read_exact(2, Duration::from_millis(500), &cancel).await;
+                    let summary_name = received_files
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let total_bytes: u64 = received_files.iter().map(|(_, s)| *s).sum();
+                    return Ok((summary_name, total_bytes));
+                }
+                ZNAK => {
+                    send_serial_raw(&tx_queue, zrinit_frame.clone()).await?;
+                }
+                ZCAN => return Err(anyhow!("对端取消传输")),
+                _ => {}
+            }
+        }
+    }
+    .await;
+
+    match res {
+        Ok((name, sz)) => emit_transfer_evt_proto(
+            &sink,
+            &panel_id,
+            "zmodem",
+            "done",
+            "recv",
+            &name,
+            sz,
+            sz,
+            None,
+        ),
+        Err(e) if e.to_string() == "CANCELLED" => {
+            let _ = send_serial_raw(&tx_queue, build_zmodem_cancel_seq()).await;
+            emit_transfer_evt_proto(
+                &sink,
+                &panel_id,
+                "zmodem",
+                "cancel",
+                "recv",
+                &last_name,
+                0,
+                last_total,
+                None,
+            );
+        }
+        Err(e) => {
+            let _ = send_serial_raw(&tx_queue, build_zmodem_cancel_seq()).await;
+            emit_transfer_evt_proto(
+                &sink,
+                &panel_id,
+                "zmodem",
+                "error",
+                "recv",
+                &last_name,
+                0,
+                last_total,
+                Some(e.to_string()),
+            );
+        }
+    }
+}
+
 fn is_ch340_glitch_message(msg: &str) -> bool {
     let lower = msg.to_lowercase();
     lower.contains("setcommstate")
@@ -2022,6 +2853,123 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e.panel_id == "recv" && e.payload["state"] == "done"));
+        let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn serial_config_normalizes_legacy_flat_presets_into_sessions_and_last() {
+        let legacy = json!({
+            "path": "COM7",
+            "baudRate": 921600,
+            "dataBits": 8,
+            "parity": "none",
+            "stopBits": 1,
+            "rtscts": false,
+            "encoding": "gbk",
+            "presets": [{ "name": "DevBoard", "params": { "path": "COM7", "baudRate": 921600 } }]
+        });
+        let norm = SerialService::normalize_config(legacy);
+        assert_eq!(norm["last"]["path"], "COM7");
+        assert_eq!(norm["last"]["baudRate"], 921600);
+        assert_eq!(norm["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(norm["sessions"][0]["name"], "DevBoard");
+        assert!(norm.get("presets").is_none());
+        assert_eq!(norm["encoding"], "gbk");
+    }
+
+    #[tokio::test]
+    async fn zmodem_send_and_recv_roundtrip_binary_file_with_all_zdle_bytes() {
+        struct CollectSink(StdMutex<Vec<ToolEvent>>);
+        impl EventSink for CollectSink {
+            fn emit(&self, event: ToolEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let sink = Arc::new(CollectSink(StdMutex::new(Vec::new())));
+        let (rx_pub_a, _) = tokio::sync::broadcast::channel::<StreamDataEvent>(128);
+        let (rx_pub_b, _) = tokio::sync::broadcast::channel::<StreamDataEvent>(128);
+        let (tx_a, tx_a_rx) = std_mpsc::channel::<TxPacket>();
+        let (tx_b, tx_b_rx) = std_mpsc::channel::<TxPacket>();
+
+        let b_pub = rx_pub_b.clone();
+        std::thread::spawn(move || {
+            while let Ok(pkt) = tx_a_rx.recv() {
+                let _ = b_pub.send(StreamDataEvent {
+                    transport: Transport::Serial,
+                    panel_id: "zrecv".into(),
+                    connection_id: 22,
+                    text: String::new(),
+                    bytes: pkt.bytes,
+                    received_at: 0,
+                });
+                if let Some(ack) = pkt.ack {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+        });
+        let a_pub = rx_pub_a.clone();
+        std::thread::spawn(move || {
+            while let Ok(pkt) = tx_b_rx.recv() {
+                let _ = a_pub.send(StreamDataEvent {
+                    transport: Transport::Serial,
+                    panel_id: "zsend".into(),
+                    connection_id: 11,
+                    text: String::new(),
+                    bytes: pkt.bytes,
+                    received_at: 0,
+                });
+                if let Some(ack) = pkt.ack {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+        });
+
+        // 构造包含全部 0x00..=0xFF 字节及特殊序列 `@\r` 的多子包二进制文件
+        let mut payload = Vec::with_capacity(4200);
+        for _ in 0..16 {
+            for b in 0u8..=255u8 {
+                payload.push(b);
+            }
+            payload.extend_from_slice(b"@\r\x18\x11\x13\x7f\xff");
+        }
+        let recv_dir = std::env::temp_dir().join(format!("devkit_zmodem_rt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&recv_dir);
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        let send_task = tokio::spawn(run_zmodem_send(
+            sink.clone(),
+            "zsend".into(),
+            11,
+            "zfirmware.bin".into(),
+            payload.clone(),
+            tx_a,
+            rx_pub_a.subscribe(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let recv_task = tokio::spawn(run_zmodem_recv(
+            sink.clone(),
+            "zrecv".into(),
+            22,
+            recv_dir.clone(),
+            tx_b,
+            rx_pub_b.subscribe(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        let (r1, r2) = tokio::join!(send_task, recv_task);
+        r1.unwrap();
+        r2.unwrap();
+
+        let saved = fs::read(recv_dir.join("zfirmware.bin")).unwrap();
+        assert_eq!(saved, payload);
+        let events = sink.0.lock().unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.panel_id == "zsend" && e.payload["protocol"] == "zmodem" && e.payload["state"] == "done"));
+        assert!(events
+            .iter()
+            .any(|e| e.panel_id == "zrecv" && e.payload["protocol"] == "zmodem" && e.payload["state"] == "done"));
         let _ = fs::remove_dir_all(&recv_dir);
     }
 }

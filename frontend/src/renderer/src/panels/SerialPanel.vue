@@ -758,14 +758,20 @@ async function savePreset(): Promise<void> {
     connectionError.value = t('serialUi.invalidParams')
     return
   }
-  const name = newPresetName.value.trim() || `${next.path} @ ${next.baudRate}`
-  const list = config.value.sessions.filter((s) => s.name !== name)
-  list.unshift({ name, params: { ...next } })
-  config.value.sessions = list
-  presetName.value = name
-  newPresetName.value = ''
-  await persistConfig()
-  ElMessage.success(t('serialUi.presetSaved', { name }))
+  try {
+    const name = newPresetName.value.trim() || `${next.path} @ ${next.baudRate}`
+    const currentSessions = Array.isArray(config.value.sessions) ? config.value.sessions : []
+    const list = currentSessions.filter((s) => s.name !== name)
+    list.unshift({ name, params: { ...next } })
+    config.value.sessions = list
+    presetName.value = name
+    newPresetName.value = ''
+    connectionError.value = ''
+    await persistConfig()
+    ElMessage.success(t('serialUi.presetSaved', { name }))
+  } catch (error) {
+    connectionError.value = String(error)
+  }
 }
 
 /** 第一次点击进入待确认状态，再点一次才真正删除 */
@@ -782,7 +788,8 @@ async function deletePreset(): Promise<void> {
   const name = presetName.value.trim()
   const preset = sessions.value.find((item) => item.name === name)
   if (!preset || !config.value) return
-  config.value.sessions = config.value.sessions.filter((item) => item.name !== name)
+  const currentSessions = Array.isArray(config.value.sessions) ? config.value.sessions : []
+  config.value.sessions = currentSessions.filter((item) => item.name !== name)
   presetName.value = ''
   await persistConfig()
   ElMessage.success(t('serialUi.presetDeleted', { name }))
