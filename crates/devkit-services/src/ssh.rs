@@ -4,6 +4,7 @@ use crate::term_history::{
 };
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
+use devkit_plugins::bridge::{StreamDataEvent, StreamHub, Transport, TransportWriteFn};
 use russh::client::{self, Handle};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh::{ChannelMsg, Disconnect};
@@ -50,6 +51,7 @@ pub struct SshService {
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
     ui: Arc<dyn HostUiBridge>,
+    stream_hub: Arc<Mutex<StreamHub>>,
     sessions: Mutex<HashMap<String, SshSession>>,
     picked_history: Mutex<HashMap<String, PathBuf>>,
 }
@@ -59,11 +61,13 @@ impl SshService {
         sink: Arc<dyn EventSink>,
         store: Arc<ConfigStore>,
         ui: Arc<dyn HostUiBridge>,
+        stream_hub: Arc<Mutex<StreamHub>>,
     ) -> Self {
         Self {
             sink,
             store,
             ui,
+            stream_hub,
             sessions: Mutex::new(HashMap::new()),
             picked_history: Mutex::new(HashMap::new()),
         }
@@ -124,15 +128,24 @@ impl SshService {
     }
 
     async fn close_session(&self, panel_id: &str) {
-        let mut map = self.sessions.lock().await;
-        if panel_id == "*" {
-            for (_, s) in map.drain() {
+        let mut closed_panels = Vec::new();
+        {
+            let mut map = self.sessions.lock().await;
+            if panel_id == "*" {
+                for (pid, s) in map.drain() {
+                    let _ = s.tx.send(SshCommand::Close);
+                    s.task.abort();
+                    closed_panels.push(pid);
+                }
+            } else if let Some(s) = map.remove(panel_id) {
                 let _ = s.tx.send(SshCommand::Close);
                 s.task.abort();
+                closed_panels.push(panel_id.to_string());
             }
-        } else if let Some(s) = map.remove(panel_id) {
-            let _ = s.tx.send(SshCommand::Close);
-            s.task.abort();
+        }
+        let mut hub = self.stream_hub.lock().await;
+        for pid in closed_panels {
+            hub.on_disconnected(Transport::Ssh, &pid);
         }
     }
 
@@ -218,6 +231,18 @@ impl SshService {
         let log_for_task = log_writer.clone();
 
         let (tx, mut rx) = mpsc::unbounded_channel::<SshCommand>();
+        let tx_for_hub = tx.clone();
+        let write_fn: TransportWriteFn = Arc::new(move |bytes: Vec<u8>, _secret: bool| {
+            tx_for_hub
+                .send(SshCommand::Write(bytes))
+                .map_err(|_| anyhow!("SSH 写入通道已关闭"))
+        });
+        let (connection_id, rx_pub) = {
+            let mut hub = self.stream_hub.lock().await;
+            let cid = hub.register_session(Transport::Ssh, panel_id, Some(write_fn), None);
+            (cid, hub.rx_publisher())
+        };
+        let hub_for_eof = self.stream_hub.clone();
         let sink = self.sink.clone();
         let pid = panel_id.to_string();
         let gen_id = format!(
@@ -255,7 +280,26 @@ impl SshService {
                     + bytes_len as u64;
                 let total_tx = tx_for_task.load(Ordering::Relaxed);
                 let text = String::from_utf8_lossy(pending).into_owned();
+                let raw_bytes = if rx_pub.receiver_count() > 0 {
+                    Some(pending.clone())
+                } else {
+                    None
+                };
                 pending.clear();
+                if let Some(bytes) = raw_bytes {
+                    let received_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let _ = rx_pub.send(StreamDataEvent {
+                        transport: Transport::Ssh,
+                        panel_id: pid.clone(),
+                        connection_id,
+                        text: text.clone(),
+                        bytes,
+                        received_at,
+                    });
+                }
                 sink.emit(ToolEvent {
                     tool: "ssh".into(),
                     panel_id: pid.clone(),
@@ -324,6 +368,7 @@ impl SshService {
                             }
                             Some(ChannelMsg::Eof) | None => {
                                 flush_pending(&mut pending, &mut seq, &mut last_emit, &mut flush_armed);
+                                hub_for_eof.lock().await.on_disconnected(Transport::Ssh, &pid);
                                 sink.emit(ToolEvent {
                                     tool: "ssh".into(),
                                     panel_id: pid.clone(),

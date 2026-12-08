@@ -2,7 +2,10 @@ use devkit_plugins::auth::{
     AuthProxyRequest, AuthProxyResponse, AuthScope, AuthSessionHost, CachedCookieJar,
     CookieProvider,
 };
-use devkit_services::{BoxFuture, EventSink, HostUiBridge, ServiceRegistry, ToolEvent, ToolInvokeRequest};
+use devkit_services::{
+    BoxFuture, EventSink, HostUiBridge, PluginAuthBridge, ServiceRegistry, ToolEvent,
+    ToolInvokeRequest,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -96,6 +99,223 @@ impl CookieProvider for TauriCookieProvider {
             return Ok(cached);
         }
         Err(anyhow::anyhow!("认证分区 {partition_id} 尚未登录，请先完成托管登录"))
+    }
+}
+
+fn read_json_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = value;
+    for seg in path.split('.') {
+        cur = cur.as_object()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+struct TauriPluginAuthBridge {
+    app: AppHandle,
+    auth_host: Arc<AuthSessionHost>,
+}
+
+impl TauriPluginAuthBridge {
+    async fn check_authenticated(
+        &self,
+        partition_id: &str,
+        scope: &AuthScope,
+        check: &Value,
+    ) -> bool {
+        let Some(check_url) = check.get("url").and_then(Value::as_str) else {
+            return false;
+        };
+        let check_type = check
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("http-ok");
+        let caps: HashSet<String> = ["auth.session".to_string()].into_iter().collect();
+        let req = AuthProxyRequest {
+            method: "GET".into(),
+            url: check_url.to_string(),
+            headers: vec![("Accept".into(), "application/json, */*".into())],
+            body: None,
+            timeout_ms: Some(8_000),
+        };
+        let Ok(resp) = self
+            .auth_host
+            .proxy_request(&caps, scope, partition_id, req)
+            .await
+        else {
+            return false;
+        };
+        if !(200..300).contains(&resp.status) {
+            return false;
+        }
+        if check_type == "http-ok" {
+            return true;
+        }
+        let field = check
+            .get("field")
+            .and_then(Value::as_str)
+            .unwrap_or("authenticated");
+        serde_json::from_str::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| read_json_path(&v, field).and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+}
+
+impl PluginAuthBridge for TauriPluginAuthBridge {
+    fn login<'a>(
+        &'a self,
+        partition_id: &'a str,
+        options: Value,
+    ) -> BoxFuture<'a, anyhow::Result<Value>> {
+        let partition_id = partition_id.to_string();
+        Box::pin(async move {
+            let login_url = options
+                .get("loginUrl")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("auth.login 缺少 loginUrl"))?
+                .to_string();
+            let auth_origins: Vec<String> = options
+                .get("authOrigins")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let scope = AuthScope::validate(&login_url, &auth_origins)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let check = options.get("check").cloned().unwrap_or(Value::Null);
+
+            if !check.is_null() && self.check_authenticated(&partition_id, &scope, &check).await {
+                return Ok(serde_json::json!({ "ok": true, "authenticated": true }));
+            }
+
+            let title = options
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("DevKit Login")
+                .to_string();
+            let label = format!("auth-{partition_id}");
+            if let Some(existing) = self.app.get_webview_window(&label) {
+                let _ = existing.show();
+                let _ = existing.set_focus();
+            } else {
+                let data_dir = self
+                    .app
+                    .path()
+                    .app_data_dir()
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?
+                    .join("auth-partitions")
+                    .join(&partition_id);
+                let parsed = Url::parse(&scope.login_url)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
+                    .title(title)
+                    .inner_size(960.0, 680.0)
+                    .data_directory(data_dir)
+                    .build()
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            }
+
+            let timeout_ms = options
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(180_000)
+                .clamp(5_000, 600_000);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+
+            while std::time::Instant::now() < deadline {
+                if self.app.get_webview_window(&label).is_none() {
+                    return Err(anyhow::anyhow!("登录窗口已关闭，认证未完成"));
+                }
+                if !check.is_null()
+                    && self.check_authenticated(&partition_id, &scope, &check).await
+                {
+                    if let Some(win) = self.app.get_webview_window(&label) {
+                        let _ = win.close();
+                    }
+                    return Ok(serde_json::json!({ "ok": true, "authenticated": true }));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(900));
+            }
+            Err(anyhow::anyhow!("等待托管登录超时"))
+        })
+    }
+
+    fn request<'a>(
+        &'a self,
+        partition_id: &'a str,
+        capabilities: &'a HashSet<String>,
+        options: Value,
+    ) -> BoxFuture<'a, anyhow::Result<Value>> {
+        let partition_id = partition_id.to_string();
+        let caps = capabilities.clone();
+        Box::pin(async move {
+            let login_url = options
+                .get("loginUrl")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("auth.request 缺少 loginUrl"))?;
+            let auth_origins: Vec<String> = options
+                .get("authOrigins")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let scope = AuthScope::validate(login_url, &auth_origins)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let url = options
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("auth.request 缺少 url"))?
+                .to_string();
+            let method = options
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_string();
+            let headers: Vec<(String, String)> = options
+                .get("headers")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let body = options
+                .get("body")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let timeout_ms = options.get("timeoutMs").and_then(Value::as_u64);
+
+            let resp = self
+                .auth_host
+                .proxy_request(
+                    &caps,
+                    &scope,
+                    &partition_id,
+                    AuthProxyRequest {
+                        method,
+                        url,
+                        headers,
+                        body,
+                        timeout_ms,
+                    },
+                )
+                .await?;
+            Ok(serde_json::json!({
+                "status": resp.status,
+                "text": resp.body,
+                "body": resp.body,
+                "truncated": resp.truncated
+            }))
+        })
     }
 }
 
@@ -351,10 +571,6 @@ pub fn run() {
             let sink = Arc::new(TauriEventSink {
                 app: app.handle().clone(),
             });
-            let registry = Arc::new(ServiceRegistry::with_ui(
-                sink,
-                Arc::new(TauriHostUiBridge),
-            ));
             let cookies = Arc::new(TauriCookieProvider {
                 app: app.handle().clone(),
                 cache: Arc::new(CachedCookieJar::default()),
@@ -362,6 +578,15 @@ pub fn run() {
             let auth_host = Arc::new(
                 AuthSessionHost::new(cookies).expect("failed to initialize AuthSessionHost"),
             );
+            let auth_bridge = Arc::new(TauriPluginAuthBridge {
+                app: app.handle().clone(),
+                auth_host: auth_host.clone(),
+            });
+            let registry = Arc::new(ServiceRegistry::with_bridges(
+                sink,
+                Arc::new(TauriHostUiBridge),
+                auth_bridge,
+            ));
             app.manage(AppState {
                 registry,
                 auth_host,

@@ -45,7 +45,10 @@ export const pluginsUiMessages = {
       installFileConfirm: '外部插件在独立进程中运行，并具有本机文件和网络访问能力。请只选择你信任的 JSON 插件包。',
       installFileTitle: '从文件安装',
       chooseFile: '选择文件',
-      cancel: '取消'
+      cancel: '取消',
+      searchPlaceholder: '搜索官方插件、已安装扩展或内置模块…',
+      officialInstallable: '官方可安装',
+      supportedTransports: '支持传输：{transports}'
     },
     extSources: {
       title: '扩展源管理',
@@ -67,7 +70,10 @@ export const pluginsUiMessages = {
       addBtn: '添加扩展源',
       done: '完成',
       installConfirm: '从「{source}」安装 {name} {version}（{host}）。插件具有本机文件和网络访问能力，请确认你信任此代码。',
-      installConfirmTitle: '确认安装插件'
+      installConfirmTitle: '确认安装插件',
+      searchPlaceholder: '搜索官方或自定义扩展（名称 / ID / 传输类型）…',
+      installed: '已安装',
+      reinstall: '重装'
     },
     sessionPlugins: {
       transportSerial: '串口',
@@ -213,7 +219,10 @@ export const pluginsUiMessages = {
       installFileConfirm: 'External plugins run in a separate process with local file and network access. Only select trusted JSON plugin packages.',
       installFileTitle: 'Install from file',
       chooseFile: 'Choose file',
-      cancel: 'Cancel'
+      cancel: 'Cancel',
+      searchPlaceholder: 'Search official plugins, installed extensions, or built-in modules…',
+      officialInstallable: 'Official · Available',
+      supportedTransports: 'Transports: {transports}'
     },
     extSources: {
       title: 'Extension Sources',
@@ -235,7 +244,10 @@ export const pluginsUiMessages = {
       addBtn: 'Add source',
       done: 'Done',
       installConfirm: 'Install {name} {version} from “{source}” ({host})? Plugins have local file and network access; make sure you trust this code.',
-      installConfirmTitle: 'Confirm plugin installation'
+      installConfirmTitle: 'Confirm plugin installation',
+      searchPlaceholder: 'Search official or custom extensions (name / ID / transport)…',
+      installed: 'Installed',
+      reinstall: 'Reinstall'
     },
     sessionPlugins: {
       transportSerial: 'serial',

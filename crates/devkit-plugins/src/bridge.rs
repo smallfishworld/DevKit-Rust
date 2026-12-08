@@ -1,7 +1,9 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 
 pub const MAX_HOLD_BYTES: usize = 1_048_576;
 pub const MAX_HOLD_DURATION: Duration = Duration::from_secs(300);
@@ -21,6 +23,26 @@ pub struct SessionKey {
     pub panel_id: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct StreamDataEvent {
+    pub transport: Transport,
+    pub panel_id: String,
+    pub connection_id: u64,
+    pub text: String,
+    pub bytes: Vec<u8>,
+    pub received_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamDisconnectEvent {
+    pub transport: Transport,
+    pub panel_id: String,
+    pub connection_id: u64,
+}
+
+pub type TransportWriteFn = Arc<dyn Fn(Vec<u8>, bool) -> Result<()> + Send + Sync>;
+pub type TransportSecretFn = Arc<dyn Fn(String) + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamLease {
     pub lease_id: String,
@@ -31,23 +53,43 @@ pub struct StreamLease {
 
 struct HeldInput {
     lease_id: String,
+    owner_id: String,
     started_at: Instant,
+    max_bytes: usize,
+    max_duration: Duration,
     chunks: Vec<Vec<u8>>,
     total_bytes: usize,
 }
 
 struct SessionState {
     connection_id: u64,
+    connected: bool,
     exclusive: Option<StreamLease>,
     held_input: Option<HeldInput>,
     subscribers: HashMap<String, u64>,
+    write_fn: Option<TransportWriteFn>,
+    secret_fn: Option<TransportSecretFn>,
 }
 
 /// 跨传输流会话桥接与连接代际租约仲裁器
-#[derive(Default)]
 pub struct StreamHub {
     sessions: HashMap<SessionKey, SessionState>,
     next_lease_seq: u64,
+    rx_tx: broadcast::Sender<StreamDataEvent>,
+    disconnect_tx: broadcast::Sender<StreamDisconnectEvent>,
+}
+
+impl Default for StreamHub {
+    fn default() -> Self {
+        let (rx_tx, _) = broadcast::channel(512);
+        let (disconnect_tx, _) = broadcast::channel(128);
+        Self {
+            sessions: HashMap::new(),
+            next_lease_seq: 0,
+            rx_tx,
+            disconnect_tx,
+        }
+    }
 }
 
 impl StreamHub {
@@ -55,23 +97,68 @@ impl StreamHub {
         Self::default()
     }
 
+    /// 供传输层 RX 线程缓存的零锁广播发送端（绝不在 RX 热路径争抢 StreamHub 锁）
+    pub fn rx_publisher(&self) -> broadcast::Sender<StreamDataEvent> {
+        self.rx_tx.clone()
+    }
+
+    pub fn subscribe_rx(&self) -> broadcast::Receiver<StreamDataEvent> {
+        self.rx_tx.subscribe()
+    }
+
+    pub fn subscribe_disconnects(&self) -> broadcast::Receiver<StreamDisconnectEvent> {
+        self.disconnect_tx.subscribe()
+    }
+
+    pub fn publish_rx(&self, event: StreamDataEvent) {
+        let _ = self.rx_tx.send(event);
+    }
+
     /// 每次打开/重连会话时递增连接代际，自动失效全部旧租约、旧订阅与暂存扣留输入
     pub fn on_connected(&mut self, transport: Transport, panel_id: &str) -> u64 {
+        self.register_session(transport, panel_id, None, None)
+    }
+
+    /// 注册活跃传输会话并绑定底层写函数与可选脱敏回调
+    pub fn register_session(
+        &mut self,
+        transport: Transport,
+        panel_id: &str,
+        write_fn: Option<TransportWriteFn>,
+        secret_fn: Option<TransportSecretFn>,
+    ) -> u64 {
         let key = SessionKey {
             transport,
             panel_id: panel_id.to_string(),
         };
         let entry = self.sessions.entry(key).or_insert_with(|| SessionState {
             connection_id: 0,
+            connected: false,
             exclusive: None,
             held_input: None,
             subscribers: HashMap::new(),
+            write_fn: None,
+            secret_fn: None,
         });
         entry.connection_id += 1;
+        entry.connected = true;
         entry.exclusive = None;
         entry.held_input = None;
         entry.subscribers.clear();
+        entry.write_fn = write_fn;
+        entry.secret_fn = secret_fn;
         entry.connection_id
+    }
+
+    pub fn active_connection_id(&self, transport: Transport, panel_id: &str) -> Option<u64> {
+        let key = SessionKey {
+            transport,
+            panel_id: panel_id.to_string(),
+        };
+        self.sessions
+            .get(&key)
+            .filter(|s| s.connected)
+            .map(|s| s.connection_id)
     }
 
     pub fn on_disconnected(&mut self, transport: Transport, panel_id: &str) {
@@ -80,11 +167,54 @@ impl StreamHub {
             panel_id: panel_id.to_string(),
         };
         if let Some(s) = self.sessions.get_mut(&key) {
+            let old_conn = s.connection_id;
             s.connection_id += 1;
+            s.connected = false;
             s.exclusive = None;
             s.held_input = None;
             s.subscribers.clear();
+            s.write_fn = None;
+            s.secret_fn = None;
+            let _ = self.disconnect_tx.send(StreamDisconnectEvent {
+                transport,
+                panel_id: panel_id.to_string(),
+                connection_id: old_conn,
+            });
         }
+    }
+
+    pub fn write_to_session(
+        &self,
+        transport: Transport,
+        panel_id: &str,
+        connection_id: u64,
+        lease_id: Option<&str>,
+        bytes: Vec<u8>,
+        secret: bool,
+    ) -> Result<()> {
+        self.validate_write(transport, panel_id, connection_id, lease_id)?;
+        let key = SessionKey {
+            transport,
+            panel_id: panel_id.to_string(),
+        };
+        let state = self
+            .sessions
+            .get(&key)
+            .ok_or_else(|| anyhow!("会话不存在"))?;
+        if secret {
+            if let Some(secret_fn) = &state.secret_fn {
+                let text = String::from_utf8_lossy(&bytes);
+                let trimmed = text.trim_matches(|c| c == '\r' || c == '\n');
+                if !trimmed.is_empty() {
+                    secret_fn(trimmed.to_string());
+                }
+            }
+        }
+        let write_fn = state
+            .write_fn
+            .as_ref()
+            .ok_or_else(|| anyhow!("当前传输会话未注册写入通道"))?;
+        write_fn(bytes, secret)
     }
 
     pub fn subscribe(
@@ -106,7 +236,7 @@ impl StreamHub {
             .sessions
             .get_mut(&key)
             .ok_or_else(|| anyhow!("会话未建立"))?;
-        if state.connection_id != connection_id {
+        if !state.connected || state.connection_id != connection_id {
             return Err(anyhow!("连接代际已失效，拒绝订阅"));
         }
         state
@@ -134,7 +264,7 @@ impl StreamHub {
             .sessions
             .get_mut(&key)
             .ok_or_else(|| anyhow!("会话未建立"))?;
-        if state.connection_id != connection_id {
+        if !state.connected || state.connection_id != connection_id {
             return Err(anyhow!("连接代际已变化，无法获取租约"));
         }
         if let Some(existing) = &state.exclusive {
@@ -169,7 +299,7 @@ impl StreamHub {
             .sessions
             .get(&key)
             .ok_or_else(|| anyhow!("会话不存在"))?;
-        if state.connection_id != connection_id {
+        if !state.connected || state.connection_id != connection_id {
             return Err(anyhow!("旧连接代际写入被拦截"));
         }
         if let Some(exclusive) = &state.exclusive {
@@ -193,6 +323,22 @@ impl StreamHub {
         }
     }
 
+    pub fn release_exclusive_by_id(&mut self, transport: Transport, panel_id: &str, lease_id: &str) {
+        let key = SessionKey {
+            transport,
+            panel_id: panel_id.to_string(),
+        };
+        if let Some(state) = self.sessions.get_mut(&key) {
+            if state
+                .exclusive
+                .as_ref()
+                .is_some_and(|cur| cur.lease_id == lease_id)
+            {
+                state.exclusive = None;
+            }
+        }
+    }
+
     /// 串口专属：在独占租约期间开启有界用户输入扣留
     pub fn begin_hold_input(&mut self, lease: &StreamLease) -> Result<()> {
         if lease.key.transport != Transport::Serial {
@@ -212,10 +358,94 @@ impl StreamHub {
         }
         state.held_input = Some(HeldInput {
             lease_id: lease.lease_id.clone(),
+            owner_id: lease.owner_id.clone(),
             started_at: Instant::now(),
+            max_bytes: MAX_HOLD_BYTES,
+            max_duration: MAX_HOLD_DURATION,
             chunks: Vec::new(),
             total_bytes: 0,
         });
+        Ok(())
+    }
+
+    /// 插件按会话开启有界用户输入扣留（支持在获取独占租约前预扣留，如 serial-url-relay 触发词）
+    pub fn begin_session_hold(
+        &mut self,
+        transport: Transport,
+        panel_id: &str,
+        connection_id: u64,
+        owner_id: &str,
+        max_bytes: usize,
+        max_ms: u64,
+    ) -> Result<()> {
+        if transport != Transport::Serial {
+            return Err(anyhow!("仅串口传输支持用户输入扣留"));
+        }
+        let key = SessionKey {
+            transport,
+            panel_id: panel_id.to_string(),
+        };
+        let state = self
+            .sessions
+            .get_mut(&key)
+            .ok_or_else(|| anyhow!("会话不存在"))?;
+        if !state.connected || state.connection_id != connection_id {
+            return Err(anyhow!("会话连接已变化，无法开启输入扣留"));
+        }
+        if let Some(existing) = &state.held_input {
+            if existing.owner_id != owner_id {
+                return Err(anyhow!("当前串口输入已被其他插件扣留"));
+            }
+            return Ok(());
+        }
+        state.held_input = Some(HeldInput {
+            lease_id: String::new(),
+            owner_id: owner_id.to_string(),
+            started_at: Instant::now(),
+            max_bytes: max_bytes.clamp(256, MAX_HOLD_BYTES),
+            max_duration: Duration::from_millis(max_ms.clamp(1_000, 300_000)),
+            chunks: Vec::new(),
+            total_bytes: 0,
+        });
+        Ok(())
+    }
+
+    pub fn release_session_hold(
+        &mut self,
+        transport: Transport,
+        panel_id: &str,
+        connection_id: u64,
+        owner_id: &str,
+        replay: bool,
+    ) -> Result<()> {
+        let key = SessionKey {
+            transport,
+            panel_id: panel_id.to_string(),
+        };
+        let Some(state) = self.sessions.get_mut(&key) else {
+            return Ok(());
+        };
+        if state.connection_id != connection_id {
+            state.held_input = None;
+            return Ok(());
+        }
+        let should_take = state
+            .held_input
+            .as_ref()
+            .is_some_and(|h| h.owner_id == owner_id);
+        if !should_take {
+            return Ok(());
+        }
+        let Some(held) = state.held_input.take() else {
+            return Ok(());
+        };
+        if replay && !held.chunks.is_empty() {
+            if let Some(write_fn) = state.write_fn.clone() {
+                for chunk in held.chunks {
+                    let _ = write_fn(chunk, false);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -230,8 +460,8 @@ impl StreamHub {
         let Some(held) = state.held_input.as_mut() else {
             return Ok(false);
         };
-        if held.started_at.elapsed() > MAX_HOLD_DURATION
-            || held.total_bytes + data.len() > MAX_HOLD_BYTES
+        if held.started_at.elapsed() > held.max_duration
+            || held.total_bytes + data.len() > held.max_bytes
         {
             state.held_input = None;
             return Err(anyhow!("输入扣留超出上限，已丢弃暂存数据"));
@@ -257,6 +487,30 @@ impl StreamHub {
             return Err(anyhow!("非同一独占租约，拒绝补发"));
         }
         Ok(held.chunks)
+    }
+
+    pub fn cleanup_owner(&mut self, transport: Transport, panel_id: &str, owner_id: &str) {
+        let key = SessionKey {
+            transport,
+            panel_id: panel_id.to_string(),
+        };
+        if let Some(state) = self.sessions.get_mut(&key) {
+            if state
+                .exclusive
+                .as_ref()
+                .is_some_and(|l| l.owner_id == owner_id)
+            {
+                state.exclusive = None;
+            }
+            if state
+                .held_input
+                .as_ref()
+                .is_some_and(|h| h.owner_id == owner_id)
+            {
+                state.held_input = None;
+            }
+            state.subscribers.remove(owner_id);
+        }
     }
 }
 

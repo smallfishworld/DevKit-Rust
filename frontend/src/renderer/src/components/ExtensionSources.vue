@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { Search } from '@element-plus/icons-vue'
 import { usePanelMessageBox } from '@renderer/composables/panelOverlays'
 import type { PluginSource, PluginSourceEntry } from '../../../shared/plugins'
 import { satisfiesMinVersion } from '../../../../packages/plugin-sdk/src/manifest'
@@ -13,6 +14,7 @@ const open = defineModel<boolean>({ required: true })
 const plugins = useDevicePlugins()
 const name = ref('')
 const url = ref('')
+const query = ref('')
 const busy = ref(false)
 const error = ref('')
 
@@ -38,6 +40,21 @@ function isCompatible(entry: PluginSourceEntry): boolean {
   return satisfiesMinVersion(plugins.hostVersion, entry.minHostVersion)
 }
 
+function isInstalled(entry: PluginSourceEntry): boolean {
+  return plugins.plugins.some((p) => p.id === entry.id)
+}
+
+function filteredEntries(source: PluginSource): PluginSourceEntry[] {
+  if (!source.enabled) return []
+  const q = query.value.trim().toLowerCase()
+  if (!q) return source.entries
+  return source.entries.filter((entry) =>
+    entry.name.toLowerCase().includes(q)
+    || entry.id.toLowerCase().includes(q)
+    || (entry.transports ?? []).some((tr) => tr.toLowerCase().includes(q))
+  )
+}
+
 async function install(source: PluginSource, entry: PluginSourceEntry): Promise<void> {
   try {
     await ElMessageBox.confirm(
@@ -52,13 +69,28 @@ async function install(source: PluginSource, entry: PluginSourceEntry): Promise<
 }
 
 watch(open, (visible) => {
-  if (visible) void run(() => plugins.sourceAction('sources:list'))
+  if (!visible) return
+  void run(async () => {
+    await plugins.sourceAction('sources:list')
+    const needsAutoRefresh = plugins.sources.some((s) => s.enabled && !s.refreshedAt)
+    if (needsAutoRefresh) {
+      await plugins.sourceAction('sources:refresh', {})
+    }
+  })
 })
 </script>
 
 <template>
   <el-dialog v-model="open" :title="t('extSources.title')" width="min(700px, 94vw)" append-to-body>
     <p class="source-note">{{ t('extSources.note') }}</p>
+    <el-input
+      v-model="query"
+      size="small"
+      clearable
+      :prefix-icon="Search"
+      :placeholder="t('extSources.searchPlaceholder')"
+      class="source-search"
+    />
     <el-alert v-if="error" :title="error" type="error" :closable="false" role="alert" />
     <div v-if="!plugins.sources.length" class="source-empty">{{ t('extSources.empty') }}</div>
     <section v-for="source in plugins.sources" :key="source.id" class="source-card" :data-source-kind="source.official ? 'official' : 'custom'">
@@ -68,19 +100,20 @@ watch(open, (visible) => {
         <el-switch :model-value="source.enabled" :disabled="busy" :aria-label="t('extSources.enableAria', { name: source.name })"
           @change="(enabled: unknown) => run(() => plugins.sourceAction('sources:toggle', { id: source.id, enabled }))"
         />
-        <el-button size="small" :disabled="busy || !source.enabled" @click="run(() => plugins.sourceAction('sources:refresh', { id: source.id }))">{{ t('extSources.refresh') }}</el-button>
+        <el-button size="small" :loading="busy" :disabled="busy || !source.enabled" @click="run(() => plugins.sourceAction('sources:refresh', { id: source.id }))">{{ t('extSources.refresh') }}</el-button>
         <el-button v-if="!source.official" size="small" text type="danger" :disabled="busy" @click="run(() => plugins.sourceAction('sources:remove', { id: source.id }))">{{ t('extSources.remove') }}</el-button>
       </div>
       <div class="source-note">{{ source.url }}</div>
       <div class="source-note">{{ source.refreshedAt ? t('extSources.refreshedSummary', { count: source.entries.length, time: new Date(source.refreshedAt).toLocaleString() }) : t('extSources.notRefreshed') }}</div>
-      <div v-for="entry in source.enabled ? source.entries : []" :key="entry.id" class="source-entry">
+      <div v-for="entry in filteredEntries(source)" :key="entry.id" class="source-entry">
         <span>
           {{ entry.name }} <small>{{ entry.version }}</small>
+          <el-tag v-if="isInstalled(entry)" size="small" type="success" effect="plain">{{ t('extSources.installed') }}</el-tag>
           <el-tag v-if="entry.yanked" size="small" type="danger" effect="plain">{{ t('extSources.yanked') }}</el-tag>
           <el-tag v-else-if="entry.deprecated" size="small" type="warning" effect="plain" :title="entry.deprecated">{{ t('extSources.deprecated') }}</el-tag>
           <el-tag v-if="!isCompatible(entry)" size="small" type="info" effect="plain">{{ t('extSources.minHost', { version: entry.minHostVersion }) }}</el-tag>
         </span>
-        <el-button size="small" :disabled="busy || entry.yanked || !isCompatible(entry)" @click="install(source, entry)">{{ t('extSources.install') }}</el-button>
+        <el-button size="small" :type="isInstalled(entry) ? undefined : 'primary'" :disabled="busy || entry.yanked || !isCompatible(entry)" @click="install(source, entry)">{{ isInstalled(entry) ? t('extSources.reinstall') : t('extSources.install') }}</el-button>
       </div>
     </section>
 
@@ -98,6 +131,7 @@ watch(open, (visible) => {
 
 <style scoped>
 .source-note, .source-empty { color: var(--el-text-color-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.source-search { margin-block: 8px; }
 .source-card { padding: 10px 12px; margin-block: 8px; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; }
 .source-head, .source-entry { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .source-head strong, .source-entry span { flex: 1; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }

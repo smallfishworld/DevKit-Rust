@@ -12,7 +12,9 @@ use devkit_core::logtext::tx_audit_line;
 use devkit_core::terminal_stream::OutputWindow;
 use devkit_core::transfer::build_ymodem_header_block;
 use devkit_core::vtguard::VtGuard;
-use devkit_plugins::bridge::{SecretRedactor, StreamHub, Transport};
+use devkit_plugins::bridge::{
+    SecretRedactor, StreamDataEvent, StreamHub, Transport, TransportSecretFn, TransportWriteFn,
+};
 use serde_json::{json, Value};
 use serialport::{DataBits, FlowControl, Parity, StopBits};
 #[cfg(not(windows))]
@@ -467,11 +469,55 @@ impl SerialService {
             PortControl::Generic(ctrl_port)
         };
 
-        let connection_id = self
-            .stream_hub
-            .lock()
-            .await
-            .on_connected(Transport::Serial, panel_id);
+        let tx_queue_for_hub = tx_queue.clone();
+        let tx_bytes = Arc::new(AtomicU64::new(0));
+        let rx_bytes = Arc::new(AtomicU64::new(0));
+        let tx_bytes_for_hub = tx_bytes.clone();
+        let rx_bytes_for_hub = rx_bytes.clone();
+        let sink_for_hub = self.sink.clone();
+        let pid_for_hub = panel_id.to_string();
+        let redactor_for_hub = redactor.clone();
+        let write_fn: TransportWriteFn = Arc::new(move |bytes: Vec<u8>, secret: bool| {
+            let byte_len = bytes.len();
+            let audit_line = if secret {
+                None
+            } else {
+                let text = String::from_utf8_lossy(&bytes);
+                Some(format!("{} [TX] {}", host_timestamp(), tx_audit_line(&text)))
+            };
+            tx_queue_for_hub
+                .send(TxPacket {
+                    bytes,
+                    audit_line,
+                    ack: None,
+                })
+                .map_err(|_| anyhow!("串口发送通道已关闭"))?;
+            let total_tx = tx_bytes_for_hub.fetch_add(byte_len as u64, Ordering::Relaxed)
+                + byte_len as u64;
+            let total_rx = rx_bytes_for_hub.load(Ordering::Relaxed);
+            sink_for_hub.emit(ToolEvent {
+                tool: "serial".into(),
+                panel_id: pid_for_hub.clone(),
+                event_type: "tx".into(),
+                payload: json!({ "rxBytes": total_rx, "txBytes": total_tx }),
+            });
+            Ok(())
+        });
+        let secret_fn: TransportSecretFn = Arc::new(move |secret: String| {
+            if let Ok(mut r) = redactor_for_hub.lock() {
+                r.register_secret(secret);
+            }
+        });
+        let (connection_id, rx_pub) = {
+            let mut hub = self.stream_hub.lock().await;
+            let cid = hub.register_session(
+                Transport::Serial,
+                panel_id,
+                Some(write_fn),
+                Some(secret_fn),
+            );
+            (cid, hub.rx_publisher())
+        };
 
         // 启动时按配置执行一次 12 个月过期自动归档清理
         let retention = self
@@ -493,8 +539,6 @@ impl SerialService {
         let win_clone = output_window.clone();
         let red_clone = redactor.clone();
         let log_clone = log_writer.clone();
-        let rx_bytes = Arc::new(AtomicU64::new(0));
-        let tx_bytes = Arc::new(AtomicU64::new(0));
         let rx_clone = rx_bytes.clone();
         let tx_clone = tx_bytes.clone();
         let sink = self.sink.clone();
@@ -521,11 +565,31 @@ impl SerialService {
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| "utf8".into());
                 let decoded = decode_bytes(pending, &enc);
+                let raw_bytes_for_plugin = if rx_pub.receiver_count() > 0 {
+                    Some(pending.clone())
+                } else {
+                    None
+                };
                 pending.clear();
                 let safe_text = red_clone
                     .lock()
                     .map(|mut r| r.redact_chunk(&decoded))
                     .unwrap_or(decoded);
+
+                if let Some(raw_bytes) = raw_bytes_for_plugin {
+                    let received_at = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let _ = rx_pub.send(StreamDataEvent {
+                        transport: Transport::Serial,
+                        panel_id: pid.clone(),
+                        connection_id,
+                        text: safe_text.clone(),
+                        bytes: raw_bytes,
+                        received_at,
+                    });
+                }
 
                 // 先推渲染，再把原始安全文本异步投递给后台日志线程（RX 热路径零正则、零磁盘 syscall）
                 let guarded = vt_guard.push(&safe_text);
@@ -775,6 +839,16 @@ impl ToolService for SerialService {
                         };
 
                     let byte_len = bytes.len();
+                    if !is_secret {
+                        let held = self
+                            .stream_hub
+                            .lock()
+                            .await
+                            .push_held_input(panel_id, bytes.clone())?;
+                        if held {
+                            return Ok(json!({ "ok": true, "bytes": byte_len, "held": true }));
+                        }
+                    }
                     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
                     tx_queue
                         .send(TxPacket {

@@ -2,6 +2,7 @@ use crate::config_store::ConfigStore;
 use crate::{BoxFuture, EventSink, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
 use devkit_core::hexutil::format_hex;
+use devkit_plugins::bridge::{StreamDataEvent, StreamHub, Transport, TransportWriteFn};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,26 +28,41 @@ struct NetSession {
 pub struct NetService {
     sink: Arc<dyn EventSink>,
     store: Arc<ConfigStore>,
+    stream_hub: Arc<Mutex<StreamHub>>,
     sessions: Mutex<HashMap<String, NetSession>>,
 }
 
 impl NetService {
-    pub fn new(sink: Arc<dyn EventSink>, store: Arc<ConfigStore>) -> Self {
+    pub fn new(
+        sink: Arc<dyn EventSink>,
+        store: Arc<ConfigStore>,
+        stream_hub: Arc<Mutex<StreamHub>>,
+    ) -> Self {
         Self {
             sink,
             store,
+            stream_hub,
             sessions: Mutex::new(HashMap::new()),
         }
     }
 
     async fn stop_session(&self, panel_id: &str) {
-        let mut map = self.sessions.lock().await;
-        if panel_id == "*" {
-            for (_, s) in map.drain() {
+        let mut closed = Vec::new();
+        {
+            let mut map = self.sessions.lock().await;
+            if panel_id == "*" {
+                for (pid, s) in map.drain() {
+                    s.task.abort();
+                    closed.push(pid);
+                }
+            } else if let Some(s) = map.remove(panel_id) {
                 s.task.abort();
+                closed.push(panel_id.to_string());
             }
-        } else if let Some(s) = map.remove(panel_id) {
-            s.task.abort();
+        }
+        let mut hub = self.stream_hub.lock().await;
+        for pid in closed {
+            hub.on_disconnected(Transport::Net, &pid);
         }
     }
 
@@ -77,6 +93,17 @@ impl NetService {
         let target = format!("{host}:{port}");
         let bind_addr = format!("{bind_host}:{local_port}");
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let tx_for_hub = tx.clone();
+        let write_fn: TransportWriteFn = Arc::new(move |bytes: Vec<u8>, _secret: bool| {
+            tx_for_hub
+                .send(bytes)
+                .map_err(|_| anyhow!("网络发送通道已关闭"))
+        });
+        let (connection_id, rx_pub) = {
+            let mut hub = self.stream_hub.lock().await;
+            let cid = hub.register_session(Transport::Net, panel_id, Some(write_fn), None);
+            (cid, hub.rx_publisher())
+        };
         let sink = self.sink.clone();
         let pid = panel_id.to_string();
         let rx_bytes = Arc::new(AtomicU64::new(0));
@@ -118,16 +145,28 @@ impl NetService {
                                     Ok(n) => {
                                         let r = rxc.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
                                         let t = txc.load(Ordering::Relaxed);
+                                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                        let ts = now_ms();
+                                        if rx_pub.receiver_count() > 0 {
+                                            let _ = rx_pub.send(StreamDataEvent {
+                                                transport: Transport::Net,
+                                                panel_id: pid.clone(),
+                                                connection_id,
+                                                text: text.clone(),
+                                                bytes: buf[..n].to_vec(),
+                                                received_at: ts,
+                                            });
+                                        }
                                         sink.emit(ToolEvent {
                                             tool: "net".into(),
                                             panel_id: pid.clone(),
                                             event_type: "data".into(),
                                             payload: json!({
                                                 "peer": peer_label,
-                                                "text": String::from_utf8_lossy(&buf[..n]),
+                                                "text": text,
                                                 "hex": format_hex(&buf[..n]),
                                                 "bytes": &buf[..n],
-                                                "time": now_ms(),
+                                                "time": ts,
                                                 "rxBytes": r,
                                                 "txBytes": t
                                             }),
@@ -182,16 +221,28 @@ impl NetService {
                                         Ok(n) => {
                                             let r = rxc.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
                                             let t = txc.load(Ordering::Relaxed);
+                                            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                            let ts = now_ms();
+                                            if rx_pub.receiver_count() > 0 {
+                                                let _ = rx_pub.send(StreamDataEvent {
+                                                    transport: Transport::Net,
+                                                    panel_id: pid.clone(),
+                                                    connection_id,
+                                                    text: text.clone(),
+                                                    bytes: buf[..n].to_vec(),
+                                                    received_at: ts,
+                                                });
+                                            }
                                             sink.emit(ToolEvent {
                                                 tool: "net".into(),
                                                 panel_id: pid.clone(),
                                                 event_type: "data".into(),
                                                 payload: json!({
                                                     "peer": peer_str,
-                                                    "text": String::from_utf8_lossy(&buf[..n]),
+                                                    "text": text,
                                                     "hex": format_hex(&buf[..n]),
                                                     "bytes": &buf[..n],
-                                                    "time": now_ms(),
+                                                    "time": ts,
                                                     "rxBytes": r,
                                                     "txBytes": t
                                                 }),
@@ -258,16 +309,28 @@ impl NetService {
                                     Ok((n, peer)) => {
                                         let r = rxc.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
                                         let t = txc.load(Ordering::Relaxed);
+                                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                        let ts = now_ms();
+                                        if rx_pub.receiver_count() > 0 {
+                                            let _ = rx_pub.send(StreamDataEvent {
+                                                transport: Transport::Net,
+                                                panel_id: pid.clone(),
+                                                connection_id,
+                                                text: text.clone(),
+                                                bytes: buf[..n].to_vec(),
+                                                received_at: ts,
+                                            });
+                                        }
                                         sink.emit(ToolEvent {
                                             tool: "net".into(),
                                             panel_id: pid.clone(),
                                             event_type: "data".into(),
                                             payload: json!({
                                                 "peer": peer.to_string(),
-                                                "text": String::from_utf8_lossy(&buf[..n]),
+                                                "text": text,
                                                 "hex": format_hex(&buf[..n]),
                                                 "bytes": &buf[..n],
-                                                "time": now_ms(),
+                                                "time": ts,
                                                 "rxBytes": r,
                                                 "txBytes": t
                                             }),
@@ -409,7 +472,8 @@ mod tests {
         let events = Arc::new(StdMutex::new(Vec::new()));
         let sink = Arc::new(CaptureSink(events.clone()));
         let store = Arc::new(ConfigStore::new(std::env::temp_dir().join("devkit_net_test.json")));
-        let svc = NetService::new(sink, store);
+        let hub = Arc::new(Mutex::new(StreamHub::new()));
+        let svc = NetService::new(sink, store, hub);
 
         let srv = svc
             .invoke("s1", "start", json!({ "mode": "tcp-server", "host": "127.0.0.1", "port": 0 }))

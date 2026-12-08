@@ -1,7 +1,14 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Component, Path};
+
+fn default_config_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {}
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,8 +17,17 @@ pub struct PluginManifestV2 {
     pub name: String,
     pub version: String,
     pub api_version: u32,
-    pub min_host_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_version: Option<String>,
     pub entry: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_config_schema")]
+    pub config_schema: Value,
+    #[serde(default)]
+    pub actions: Vec<Value>,
+    #[serde(default)]
+    pub auto_respond: bool,
     #[serde(default)]
     pub transports: Vec<String>,
     #[serde(default)]
@@ -48,12 +64,29 @@ pub fn is_safe_relative_entry(entry: &str) -> bool {
     true
 }
 
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 96 {
+        return false;
+    }
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+}
+
 pub fn validate_manifest_v2(
     manifest: &PluginManifestV2,
     host_version: &str,
 ) -> Result<(), String> {
-    if manifest.id.trim().is_empty() || manifest.id.len() > 128 {
-        return Err("插件 id 无效".into());
+    if !is_valid_plugin_id(manifest.id.trim()) {
+        return Err(format!("插件 id 无效: {}", manifest.id));
+    }
+    if manifest.name.trim().is_empty() || manifest.name.len() > 128 {
+        return Err("插件名称无效".into());
     }
     if manifest.api_version != 2 {
         return Err(format!("不支持的 apiVersion: {}，仅支持 2", manifest.api_version));
@@ -61,11 +94,13 @@ pub fn validate_manifest_v2(
     if Version::parse(manifest.version.trim_start_matches('v')).is_err() {
         return Err(format!("插件版本不是合法语义版本: {}", manifest.version));
     }
-    if !satisfies_min_version(host_version, &manifest.min_host_version) {
-        return Err(format!(
-            "当前宿主版本 {} 低于插件要求最低版本 {}",
-            host_version, manifest.min_host_version
-        ));
+    if let Some(ref min_host) = manifest.min_host_version {
+        if !min_host.trim().is_empty() && !satisfies_min_version(host_version, min_host) {
+            return Err(format!(
+                "当前宿主版本 {} 低于插件要求最低版本 {}",
+                host_version, min_host
+            ));
+        }
     }
     if !is_safe_relative_entry(&manifest.entry) {
         return Err(format!("插件入口路径越界或非法: {}", manifest.entry));
@@ -110,17 +145,26 @@ mod tests {
     #[test]
     fn validates_manifest_and_rejects_traversal() {
         let m = PluginManifestV2 {
-            id: "serial-url-relay".into(),
+            id: "devkit.serial-url-relay".into(),
             name: "Serial URL Relay".into(),
             version: "1.2.0".into(),
             api_version: 2,
-            min_host_version: "0.1.0".into(),
-            entry: "index.js".into(),
+            min_host_version: Some("0.1.0".into()),
+            entry: "src/index.cjs".into(),
+            description: "demo".into(),
+            config_schema: json!({ "type": "object", "properties": {} }),
+            actions: vec![json!({ "id": "run", "label": "Run" })],
+            auto_respond: true,
             transports: vec!["serial".into()],
             capabilities: vec!["stream.read".into()],
         };
         assert!(validate_manifest_v2(&m, "0.3.4").is_ok());
         assert!(validate_manifest_v2(&m, "0.0.9").is_err());
+
+        // 省略 minHostVersion 时同样应合法（官方 serial-url-relay 形态）
+        let mut no_min = m.clone();
+        no_min.min_host_version = None;
+        assert!(validate_manifest_v2(&no_min, "0.1.0-beta.1").is_ok());
 
         let mut bad = m.clone();
         bad.entry = "../escape.js".into();

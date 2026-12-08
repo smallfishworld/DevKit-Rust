@@ -36,6 +36,7 @@ export const useDevicePlugins = defineStore('device-plugins', () => {
         instances: PluginInstance[]
         statuses: PluginRuntimeStatus[]
         logs: PluginLogEntry[]
+        sources?: PluginSource[]
       }>('snapshot')
       if (current !== revision) return
       if (result.hostVersion) hostVersion.value = result.hostVersion
@@ -43,6 +44,7 @@ export const useDevicePlugins = defineStore('device-plugins', () => {
       instances.value = result.instances
       statuses.value = result.statuses
       logs.value = result.logs
+      if (Array.isArray(result.sources)) sources.value = result.sources
       error.value = ''
     } catch (cause) {
       if (current === revision) error.value = String(cause instanceof Error ? cause.message : cause)

@@ -74,6 +74,43 @@ impl HostUiBridge for NoopHostUiBridge {
     }
 }
 
+/// 托管认证桥接：供设备插件（如 `serial-url-relay`）在隔离 WebView 分区完成登录与同源代发请求
+pub trait PluginAuthBridge: Send + Sync {
+    fn login<'a>(
+        &'a self,
+        partition_id: &'a str,
+        options: Value,
+    ) -> BoxFuture<'a, Result<Value>>;
+
+    fn request<'a>(
+        &'a self,
+        partition_id: &'a str,
+        capabilities: &'a std::collections::HashSet<String>,
+        options: Value,
+    ) -> BoxFuture<'a, Result<Value>>;
+}
+
+pub struct NoopPluginAuthBridge;
+
+impl PluginAuthBridge for NoopPluginAuthBridge {
+    fn login<'a>(
+        &'a self,
+        _partition_id: &'a str,
+        _options: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async { Err(anyhow!("当前宿主环境未启用托管认证窗口")) })
+    }
+
+    fn request<'a>(
+        &'a self,
+        _partition_id: &'a str,
+        _capabilities: &'a std::collections::HashSet<String>,
+        _options: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async { Err(anyhow!("当前宿主环境未启用托管认证代发")) })
+    }
+}
+
 pub trait ToolService: Send + Sync {
     fn invoke<'a>(
         &'a self,
@@ -97,6 +134,14 @@ impl ServiceRegistry {
     }
 
     pub fn with_ui(sink: Arc<dyn EventSink>, ui: Arc<dyn HostUiBridge>) -> Self {
+        Self::with_bridges(sink, ui, Arc::new(NoopPluginAuthBridge))
+    }
+
+    pub fn with_bridges(
+        sink: Arc<dyn EventSink>,
+        ui: Arc<dyn HostUiBridge>,
+        auth: Arc<dyn PluginAuthBridge>,
+    ) -> Self {
         let store = Arc::new(config_store::ConfigStore::default_location());
         let stream_hub = Arc::new(Mutex::new(StreamHub::new()));
         let mut services: HashMap<String, Arc<dyn ToolService>> = HashMap::new();
@@ -125,7 +170,11 @@ impl ServiceRegistry {
         );
         services.insert(
             "net".into(),
-            Arc::new(net::NetService::new(sink.clone(), store.clone())),
+            Arc::new(net::NetService::new(
+                sink.clone(),
+                store.clone(),
+                stream_hub.clone(),
+            )),
         );
         services.insert(
             "tftp".into(),
@@ -134,7 +183,12 @@ impl ServiceRegistry {
         services.insert("bridge".into(), Arc::new(bridge::BridgeService::new(store.clone())));
         services.insert(
             "ssh".into(),
-            Arc::new(ssh::SshService::new(sink.clone(), store.clone(), ui.clone())),
+            Arc::new(ssh::SshService::new(
+                sink.clone(),
+                store.clone(),
+                ui.clone(),
+                stream_hub.clone(),
+            )),
         );
         services.insert(
             "sftp".into(),
@@ -163,11 +217,12 @@ impl ServiceRegistry {
         );
         services.insert(
             "plugins".into(),
-            Arc::new(plugins_service::PluginsService::new(
+            Arc::new(plugins_service::PluginsService::with_auth(
                 sink.clone(),
                 store.clone(),
                 ui.clone(),
                 stream_hub,
+                auth,
             )),
         );
         services.insert(
