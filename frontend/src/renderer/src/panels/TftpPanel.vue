@@ -20,9 +20,14 @@ const address = ref('0.0.0.0')
 const ipOptions = ref<Array<{ address: string; name: string }>>([])
 const running = ref(false)
 const starting = ref(false)
+const firewallStatus = ref<{ supported: boolean; blocked: boolean; allowed: boolean }>({
+  supported: false,
+  blocked: false,
+  allowed: false
+})
+const allowingFirewall = ref(false)
 const logs = ref<{ line: string; time: number }[]>([])
 const transfers = ref<TransferInfo[]>([])
-const transferMap = new Map<number, TransferInfo>()
 
 /** 标签页随端口与绑定 IP 命名，便于多个 TFTP 实例区分 */
 watch(
@@ -48,12 +53,18 @@ onMounted(async () => {
     port: number
     root: string
     address?: string
+    running?: boolean
   }
   if (Number.isFinite(res.port) && res.port >= 1 && res.port <= 65535) port.value = res.port
   root.value = res.root
   if (res.address) address.value = res.address
+  if (res.running) {
+    running.value = true
+    bindServerEvents()
+  }
   // 本机 IPv4 列表（选择监听网卡用）；顺带校验持久化的绑定 IP 是否仍有效
   await refreshIps()
+  await refreshFirewallStatus()
 })
 
 /** 端口+根目录+绑定 IP 持久化：启动成功与选择目录时各回写一次 */
@@ -74,20 +85,75 @@ function fmtBytes(n: number): string {
 }
 
 function upsertTransfer(info: TransferInfo): void {
-  const idx = transferMap.get(info.id)
-  if (idx) {
-    Object.assign(idx, info, { startedAt: idx.startedAt })
+  const existing = transfers.value.find((item) => item.id === info.id)
+  if (existing) {
+    Object.assign(existing, info, { startedAt: existing.startedAt })
   } else {
-    transferMap.set(info.id, { ...info })
-    transfers.value.unshift(transferMap.get(info.id) as TransferInfo)
+    transfers.value.unshift({ ...info })
     if (transfers.value.length > 50) {
-      const removed = transfers.value.pop()
-      if (removed) transferMap.delete(removed.id)
+      transfers.value.pop()
     }
   }
 }
 
 let unsubList: Array<() => void> = []
+
+function bindServerEvents(): void {
+  unsubList.forEach((u) => u())
+  unsubList = [
+    window.api.on('tftp', props.panelId, 'log', (payload) => {
+      logs.value.unshift(payload as { line: string; time: number })
+      if (logs.value.length > 200) logs.value.pop()
+    }),
+    window.api.on('tftp', props.panelId, 'transfer', (payload) => {
+      upsertTransfer(payload as TransferInfo)
+    })
+  ]
+}
+
+async function refreshFirewallStatus(): Promise<void> {
+  try {
+    const st = (await window.api.invoke('tftp', 'firewall:status', props.panelId)) as {
+      supported?: boolean
+      blocked?: boolean
+      allowed?: boolean
+    }
+    firewallStatus.value = {
+      supported: Boolean(st?.supported),
+      blocked: Boolean(st?.blocked),
+      allowed: Boolean(st?.allowed)
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function allowFirewall(): Promise<void> {
+  allowingFirewall.value = true
+  try {
+    const res = (await window.api.invoke('tftp', 'firewall:allow', props.panelId)) as {
+      ok?: boolean
+      error?: string
+      status?: { supported?: boolean; blocked?: boolean; allowed?: boolean }
+    }
+    if (res?.ok) {
+      if (res.status) {
+        firewallStatus.value = {
+          supported: Boolean(res.status.supported),
+          blocked: Boolean(res.status.blocked),
+          allowed: Boolean(res.status.allowed)
+        }
+      } else {
+        await refreshFirewallStatus()
+      }
+      ElMessage.success(t('tftp.firewallAllowOk'))
+    } else {
+      ElMessage.error(t('tftp.firewallAllowFailed', { error: res?.error ?? '' }))
+    }
+  } finally {
+    allowingFirewall.value = false
+  }
+}
 
 /** 拉取本机 IPv4 列表；校验当前绑定 IP 是否仍存在（网卡可能已消失），不存在回落 0.0.0.0 */
 async function refreshIps(): Promise<void> {
@@ -105,16 +171,7 @@ async function startServer(): Promise<void> {
   starting.value = true
   // 启动前刷新网卡列表并校验绑定 IP（持久化的 IP 可能因 VPN 断开/换网卡而失效）
   await refreshIps()
-  unsubList.forEach((u) => u())
-  unsubList = [
-    window.api.on('tftp', props.panelId, 'log', (payload) => {
-      logs.value.unshift(payload as { line: string; time: number })
-      if (logs.value.length > 200) logs.value.pop()
-    }),
-    window.api.on('tftp', props.panelId, 'transfer', (payload) => {
-      upsertTransfer(payload as TransferInfo)
-    })
-  ]
+  bindServerEvents()
   const res = (await window.api.invoke('tftp', 'start', props.panelId, {
     port: port.value,
     root: root.value,
@@ -126,6 +183,7 @@ async function startServer(): Promise<void> {
     persistConfig()
     const shown = res.address ?? address.value
     ElMessage.success(t('tftp.startedMsg', { address: shown, port: port.value }))
+    void refreshFirewallStatus()
   } else {
     ElMessage.error(t('tftp.startFailed', { error: res.error ?? '' }))
   }
@@ -241,12 +299,30 @@ onUnmounted(() => {
         </template>
       </div>
       <el-alert
-        type="info"
+        :type="firewallStatus.blocked ? 'warning' : firewallStatus.supported && firewallStatus.allowed ? 'success' : 'info'"
         :closable="false"
         class="fw-alert"
-        :title="t('tftp.firewallTitle')"
-        :description="t('tftp.firewallHint')"
-      />
+        :title="
+          firewallStatus.blocked
+            ? t('tftp.firewallBlockedTitle')
+            : firewallStatus.supported && firewallStatus.allowed
+              ? t('tftp.firewallAllowedTitle')
+              : t('tftp.firewallTitle')
+        "
+      >
+        <div class="fw-alert-body">
+          <span>{{ firewallStatus.blocked ? t('tftp.firewallBlockedDesc') : t('tftp.firewallHint') }}</span>
+          <el-button
+            v-if="firewallStatus.supported && (!firewallStatus.allowed || firewallStatus.blocked)"
+            size="small"
+            :type="firewallStatus.blocked ? 'warning' : 'primary'"
+            :loading="allowingFirewall"
+            @click="allowFirewall"
+          >
+            {{ t('tftp.allowFirewall') }}
+          </el-button>
+        </div>
+      </el-alert>
     </div>
 
     <!-- 传输列表 -->
@@ -313,6 +389,14 @@ onUnmounted(() => {
 
 .fw-alert {
   margin-top: 12px;
+}
+
+.fw-alert-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 .server-ip-row {

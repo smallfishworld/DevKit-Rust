@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { hostSharesQuickCmds, SPLIT_DEFAULT_PCT, splitGridColumns, splitPctAtPointer, writeStoredSplitPct } from './split-tab'
 import { useTabStore, type SplitTab } from '@renderer/stores/tabs'
 import SplitQuickCmds from './SplitQuickCmds.vue'
 import { providePanelDocument } from '../composables/usePanelWindow'
+import { setPaneResizing } from '../composables/useSidebarDrag'
 
 const props = defineProps<{ split?: SplitTab; ownerDocument?: Document }>()
 const { t } = useI18n()
@@ -20,10 +21,14 @@ const sharedCmds = computed(() => props.split && hostSharesQuickCmds(props.split
 const sharedCmdsHidden = ref(false)
 
 let dividerDrag = false
+let dividerRaf: number | null = null
+let pendingPct: number | null = null
+
 function onDividerPointerdown(e: PointerEvent): void {
   // 只响应主键，避免右键/中键在分隔条上误触发拖拽
   if (e.button !== 0) return
   dividerDrag = true
+  setPaneResizing(true)
   ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
 }
 function onDividerPointermove(e: PointerEvent): void {
@@ -38,13 +43,32 @@ function onDividerPointermove(e: PointerEvent): void {
   const rect = container.getBoundingClientRect()
   // 左侧的共享快捷命令栏不参与两个成员的宽度分配
   const leading = container.querySelector('.split-cmds')?.getBoundingClientRect().width ?? 0
-  tabs.resizeSplit(props.split.id, splitPctAtPointer(e.clientX - rect.left, rect.width, leading))
+  pendingPct = splitPctAtPointer(e.clientX - rect.left, rect.width, leading)
+  if (dividerRaf === null) {
+    dividerRaf = requestAnimationFrame(() => {
+      dividerRaf = null
+      if (pendingPct !== null && props.split) {
+        tabs.resizeSplit(props.split.id, pendingPct)
+        pendingPct = null
+      }
+    })
+  }
 }
 function finishDividerDrag(): void {
   if (!dividerDrag) return
   dividerDrag = false
+  if (dividerRaf !== null) {
+    cancelAnimationFrame(dividerRaf)
+    dividerRaf = null
+  }
+  if (pendingPct !== null && props.split) {
+    tabs.resizeSplit(props.split.id, pendingPct)
+    pendingPct = null
+  }
+  setPaneResizing(false)
   if (props.split) writeStoredSplitPct(props.split.splitPct)
 }
+onUnmounted(() => finishDividerDrag())
 </script>
 
 <template>

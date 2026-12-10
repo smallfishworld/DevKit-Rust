@@ -20,6 +20,7 @@ import { VtGuard, reopenResetSequence, type VtGuardStats } from '../../../shared
 import { useAppearanceStore } from '@renderer/stores/appearance'
 import { toXtermTheme } from '@renderer/theme'
 import { usePanelDocument } from '../composables/usePanelWindow'
+import { paneResizing } from '../composables/useSidebarDrag'
 import { useI18n } from 'vue-i18n'
 
 const props = withDefaults(
@@ -81,7 +82,14 @@ let webglAddon: WebglAddon | null = null
 let resizeObserver: ResizeObserver | null = null
 /** fit 节流的收尾定时器（拖动停止后补最后一次重排） */
 let fitFrame: number | null = null
+let fitRefreshFrame: number | null = null
 let fitTrailingTimer: ReturnType<typeof setTimeout> | null = null
+let pendingFitAfterDrag = false
+let stopDragWatch: (() => void) | null = null
+let webglRecoverFrame: number | null = null
+let webglContextLossCount = 0
+let webglContextLossWindowStart = 0
+let webglDisabledForSession = false
 // 被 select/clearSelection 补丁包装前的原始方法（doSearch 需要绕过锁造临时锚点选区）
 let rawSelect: ((col: number, row: number, length: number) => void) | null = null
 
@@ -94,18 +102,36 @@ function fontFamilyCss(): string {
 
 /** 重建 WebGL 渲染器：GPU 上下文丢失/窗口隐藏后恢复用 */
 function recreateWebgl(): void {
-  if (!term) return
+  if (!term || webglDisabledForSession) return
   try {
     const addon = new WebglAddon()
-    // GPU 驱动重置（如远程桌面切换、驱动恢复）会触发 contextLoss：不处理会留下
-    // 花屏/蒙版状残影。丢弃当前渲染器立即重建；重建失败自动回退 DOM 渲染。
-    // 捕获具体实例：旧实例销毁后可能仍派发一次排队的 contextLoss，
-    // 若读共享变量会误杀新建的渲染器。
+    // GPU 驱动重置或双 WebGL 分屏高频缩放时可能触发 contextLoss：
+    // 不可在事件回调里同步重建（WebView2/ANGLE 尚未恢复上下文会导致持续黑屏），
+    // 先释放并强制 DOM 渲染器刷新当前视口，再在下一帧异步重建；若短时反复丢失则回退 DOM 渲染。
     addon.onContextLoss(() => {
       if (webglAddon !== addon) return
       webglAddon?.dispose()
       webglAddon = null
-      recreateWebgl()
+      if (term) term.refresh(0, Math.max(0, term.rows - 1))
+
+      const now = Date.now()
+      if (now - webglContextLossWindowStart > 15_000) {
+        webglContextLossWindowStart = now
+        webglContextLossCount = 0
+      }
+      webglContextLossCount++
+      if (webglContextLossCount > 3) {
+        webglDisabledForSession = true
+        return
+      }
+      if (webglRecoverFrame !== null) cancelAnimationFrame(webglRecoverFrame)
+      webglRecoverFrame = requestAnimationFrame(() => {
+        webglRecoverFrame = null
+        if (!panelDocument.value.hidden && term && !webglAddon) {
+          recreateWebgl()
+          if (term) term.refresh(0, Math.max(0, term.rows - 1))
+        }
+      })
     })
     webglAddon = addon
     term.loadAddon(addon)
@@ -115,9 +141,19 @@ function recreateWebgl(): void {
 }
 
 /** Preserve the parser geometry while a v-show tab has no layout box. */
-function fitVisibleTerminal(): void {
+function fitVisibleTerminal(force = false): void {
   const box = termBox.value
-  if (box && box.clientWidth > 0 && box.clientHeight > 0) fitAddon?.fit()
+  if (!term || !fitAddon || !box || box.clientWidth <= 0 || box.clientHeight <= 0) return
+  const proposed = fitAddon.proposeDimensions()
+  if (!proposed || proposed.cols <= 0 || proposed.rows <= 0) return
+  if (!force && proposed.cols === term.cols && proposed.rows === term.rows) return
+  fitAddon.fit()
+  // WebGL 画布尺寸变化会清空帧缓冲；显式触发一次下一帧全视口重绘，彻底杜绝缩放后黑屏
+  if (fitRefreshFrame !== null) cancelAnimationFrame(fitRefreshFrame)
+  fitRefreshFrame = requestAnimationFrame(() => {
+    fitRefreshFrame = null
+    if (term) term.refresh(0, Math.max(0, term.rows - 1))
+  })
 }
 
 /** 窗口最小化/隐藏时 Windows 会丢失 GPU 上下文，回到可见时重建 WebGL 渲染器避免花屏 */
@@ -205,16 +241,18 @@ onMounted(() => {
     emit('data', data)
   })
   term.onResize(({ cols, rows }) => emit('resize', { cols, rows }))
-  // 容器尺寸变化（含标签页切换 0→有尺寸）时重排。节流 120ms：
-  // fit 改变列数时 xterm 要对整个回滚缓冲重排换行（O(行数×列数)，50 万行时单次即数百 ms），
-  // 拖侧栏/缩放窗口时鼠标每帧触发 resize，不节流会连续叠加 reflow 把界面卡死
-  const FIT_THROTTLE_MS = 120
+  // 容器尺寸变化（含标签页切换 0→有尺寸）时重排：
+  // 1) 分屏/侧栏拖拽期间延迟 fit，松手后再一次性重排，避免双终端刷屏时并发 20 万行 reflow + WebGL 画布反复重建导致卡顿或黑屏；
+  // 2) 非拖拽（窗口缩放等）采用 150ms 防抖 + 360ms 最大等待间隔。
+  const FIT_DEBOUNCE_MS = 150
+  const FIT_MAX_WAIT_MS = 360
   let lastFitAt = 0
   const runFit = (): void => {
     if (fitFrame !== null) return
     // Defer layout writes out of the ResizeObserver delivery cycle.
     fitFrame = requestAnimationFrame(() => {
       fitFrame = null
+      lastFitAt = Date.now()
       try {
         fitVisibleTerminal()
       } catch {
@@ -223,10 +261,13 @@ onMounted(() => {
     })
   }
   resizeObserver = new ResizeObserver(() => {
+    if (paneResizing.value) {
+      pendingFitAfterDrag = true
+      return
+    }
     const now = Date.now()
     const since = now - lastFitAt
-    if (since >= FIT_THROTTLE_MS) {
-      lastFitAt = now
+    if (since >= FIT_MAX_WAIT_MS) {
       if (fitTrailingTimer) {
         clearTimeout(fitTrailingTimer)
         fitTrailingTimer = null
@@ -234,15 +275,23 @@ onMounted(() => {
       runFit()
       return
     }
-    if (!fitTrailingTimer) {
-      fitTrailingTimer = setTimeout(() => {
-        fitTrailingTimer = null
-        lastFitAt = Date.now()
-        runFit()
-      }, FIT_THROTTLE_MS - since)
-    }
+    if (fitTrailingTimer) clearTimeout(fitTrailingTimer)
+    fitTrailingTimer = setTimeout(() => {
+      fitTrailingTimer = null
+      runFit()
+    }, FIT_DEBOUNCE_MS)
   })
   resizeObserver.observe(termBox.value)
+  stopDragWatch = watch(paneResizing, (resizing) => {
+    if (!resizing && pendingFitAfterDrag) {
+      pendingFitAfterDrag = false
+      if (fitTrailingTimer) {
+        clearTimeout(fitTrailingTimer)
+        fitTrailingTimer = null
+      }
+      runFit()
+    }
+  })
   termBox.value.addEventListener('mousedown', onMousedown, true)
   termBox.value.addEventListener('contextmenu', onContextmenu, true)
   // Ctrl+= / Ctrl+- / Ctrl+0 缩放（拦截，不发给远端）；Ctrl+F 打开搜索
@@ -308,6 +357,16 @@ onUnmounted(() => {
     cancelAnimationFrame(fitFrame)
     fitFrame = null
   }
+  if (fitRefreshFrame !== null) {
+    cancelAnimationFrame(fitRefreshFrame)
+    fitRefreshFrame = null
+  }
+  if (webglRecoverFrame !== null) {
+    cancelAnimationFrame(webglRecoverFrame)
+    webglRecoverFrame = null
+  }
+  stopDragWatch?.()
+  stopDragWatch = null
   resizeObserver?.disconnect()
   resizeObserver = null
   webglAddon?.dispose()
@@ -437,7 +496,7 @@ function setFontSize(size: number): void {
   if (!term || !fitAddon) return
   term.options.fontSize = size
   try {
-    fitVisibleTerminal()
+    fitVisibleTerminal(true)
   } catch {
     /* 忽略 0 尺寸 */
   }
