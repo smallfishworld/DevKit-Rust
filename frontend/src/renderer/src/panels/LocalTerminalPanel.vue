@@ -372,7 +372,8 @@ onUnmounted(() => {
 .local-terminal-panel .term-body { gap:0; }
 /* 顶部内边距与 .local-term-opts 的 7px 对齐：快捷命令标题与终端工具栏同一水平线 */
 .local-terminal-panel .quick-cmd-col { display:flex; flex-direction:column; padding:10px 10px 12px; overflow:hidden; background:var(--el-bg-color-overlay); }
-.local-terminal-panel .terminal-host :deep(.term) { border:0; border-radius:0; box-shadow:none; padding:12px 14px; }
+.local-terminal-panel .terminal-host :deep(.term) { border:0; border-radius:0; box-shadow:none; padding:0; }
+.local-terminal-panel .terminal-host :deep(.term .xterm) { padding:12px 14px; }
 .local-term-opts { display:flex; align-items:center; flex-wrap:wrap; gap:6px; padding:7px 14px; background:var(--el-bg-color-overlay); border-bottom:1px solid var(--el-border-color-lighter); }
 .local-term-opts :deep(.el-button) { margin:0; }
 .local-term-opts .local-display-button { margin-inline-start:auto; }

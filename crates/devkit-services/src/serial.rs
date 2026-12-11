@@ -145,12 +145,36 @@ where
     }))
 }
 
+/// HEX 显示每行字节数
+const HEX_BYTES_PER_LINE: usize = 16;
+/// HEX 显示下，接收间隔超过该时长则另起一行（让一帧协议数据独占一行，便于嵌入式抓包阅读）
+const HEX_IDLE_BREAK: Duration = Duration::from_millis(120);
+
+/// 把接收字节流格式化为 `48 65 6C 6C 6F ...` 的十六进制文本，每 16 字节换行；`col` 为当前行已输出字节数（跨批次保持）
+fn format_hex_stream(bytes: &[u8], col: &mut usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 3 + bytes.len() / HEX_BYTES_PER_LINE * 2 + 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02X}");
+        *col += 1;
+        if *col >= HEX_BYTES_PER_LINE {
+            out.push_str("\r\n");
+            *col = 0;
+        } else {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 struct SerialSession {
     tx_queue: std_mpsc::Sender<TxPacket>,
     control: PortControl,
     stop_flag: Arc<AtomicBool>,
     transfer_cancel: Arc<AtomicBool>,
     encoding: Arc<StdMutex<String>>,
+    /// 终端以 HEX 十六进制显示接收数据（日志与插件仍保持文本/原始字节，不受影响）
+    hex_view: Arc<AtomicBool>,
     output_window: Arc<StdMutex<OutputWindow>>,
     redactor: Arc<StdMutex<SecretRedactor>>,
     log_path: PathBuf,
@@ -379,6 +403,12 @@ impl SerialService {
                 .to_string(),
         ));
 
+        let hex_view = Arc::new(AtomicBool::new(
+            payload
+                .get("hexView")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let transfer_cancel = Arc::new(AtomicBool::new(false));
         let output_window = Arc::new(StdMutex::new(OutputWindow::new(
@@ -594,6 +624,7 @@ impl SerialService {
         }
 
         let enc_clone = encoding.clone();
+        let hex_clone = hex_view.clone();
         let win_clone = output_window.clone();
         let red_clone = redactor.clone();
         let log_clone = log_writer.clone();
@@ -608,6 +639,8 @@ impl SerialService {
             let mut pending: Vec<u8> = Vec::with_capacity(SERIAL_COALESCE_MAX_BYTES);
             let mut last_emit = Instant::now() - SERIAL_COALESCE_WINDOW;
             let mut fatal_err: Option<String> = None;
+            let mut hex_col: usize = 0;
+            let mut last_rx_at = Instant::now();
 
             let mut flush_pending = |pending: &mut Vec<u8>| {
                 if pending.is_empty() {
@@ -623,6 +656,20 @@ impl SerialService {
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| "utf8".into());
                 let decoded = decode_bytes(pending, &enc);
+                // HEX 显示：直接把原始字节格式化为十六进制文本（接收间隔较长时另起一行）
+                let hex_text = if hex_clone.load(Ordering::Relaxed) {
+                    let mut prefix = String::new();
+                    if hex_col > 0 && last_rx_at.elapsed() >= HEX_IDLE_BREAK {
+                        prefix.push_str("\r\n");
+                        hex_col = 0;
+                    }
+                    let body = format_hex_stream(pending, &mut hex_col);
+                    Some(prefix + &body)
+                } else {
+                    hex_col = 0;
+                    None
+                };
+                last_rx_at = Instant::now();
                 let raw_bytes_for_plugin = if rx_pub.receiver_count() > 0 {
                     Some(pending.clone())
                 } else {
@@ -650,11 +697,17 @@ impl SerialService {
                 }
 
                 // 先推渲染，再把原始安全文本异步投递给后台日志线程（RX 热路径零正则、零磁盘 syscall）
-                let guarded = vt_guard.push(&safe_text);
-                if !guarded.out.is_empty() {
+                let (render_text, vt_stats) = match hex_text {
+                    Some(h) => (h, Value::Null),
+                    None => {
+                        let guarded = vt_guard.push(&safe_text);
+                        (guarded.out, json!(guarded.stats))
+                    }
+                };
+                if !render_text.is_empty() {
                     let (frames, stats) = win_clone
                         .lock()
-                        .map(|mut w| (w.push(guarded.out), w.stats()))
+                        .map(|mut w| (w.push(render_text), w.stats()))
                         .unwrap_or_default();
                     for frame in frames {
                         sink.emit(ToolEvent {
@@ -669,7 +722,7 @@ impl SerialService {
                                 "bytes": chunk_len,
                                 "rxBytes": total_rx,
                                 "txBytes": total_tx,
-                                "vtStats": guarded.stats,
+                                "vtStats": vt_stats,
                                 "flow": stats
                             }),
                         });
@@ -746,6 +799,7 @@ impl SerialService {
                 stop_flag,
                 transfer_cancel,
                 encoding,
+                hex_view,
                 output_window,
                 redactor,
                 log_path: log_path.clone(),
@@ -1105,6 +1159,17 @@ impl ToolService for SerialService {
                         }
                     }
                     Ok(json!({ "ok": true, "encoding": enc }))
+                }
+                "hex:set" => {
+                    let enabled = payload
+                        .as_bool()
+                        .or_else(|| payload.get("enabled").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    let map = self.sessions.lock().await;
+                    if let Some(s) = map.get(panel_id) {
+                        s.hex_view.store(enabled, Ordering::Relaxed);
+                    }
+                    Ok(json!({ "ok": true, "hexView": enabled }))
                 }
                 "log:get-dir" => {
                     let dir = self.resolve_log_dir().await;
@@ -2854,6 +2919,19 @@ mod tests {
             .iter()
             .any(|e| e.panel_id == "recv" && e.payload["state"] == "done"));
         let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn formats_hex_stream_with_16_byte_lines_across_batches() {
+        let mut col = 0usize;
+        let first = format_hex_stream(&[0x48, 0x65, 0x6C], &mut col);
+        assert_eq!(first, "48 65 6C ");
+        assert_eq!(col, 3);
+        let rest: Vec<u8> = (0..14).collect();
+        let second = format_hex_stream(&rest, &mut col);
+        // 3 + 14 = 17 \u5b57\u8282\uff1a\u7b2c 16 \u4e2a\u5b57\u8282\u540e\u6362\u884c\uff0c\u5269 1 \u5b57\u8282\u7559\u5728\u4e0b\u4e00\u884c
+        assert_eq!(second, "00 01 02 03 04 05 06 07 08 09 0A 0B 0C\r\n0D ");
+        assert_eq!(col, 1);
     }
 
     #[test]

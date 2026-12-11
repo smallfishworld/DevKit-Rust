@@ -60,6 +60,8 @@ export interface SerialConfig {
   sidebarHidden?: boolean
   /** 收发编码（收：按它解码线上的字节；发：按它编码下发文本；默认 UTF-8） */
   encoding: SerialEncoding
+  /** 接收以 HEX 十六进制显示（默认关；日志仍按文本保存） */
+  hexView?: boolean
 }
 
 /** 文件传输协议：YMODEM（ry/sy）或 ZMODEM（rz/sz） */

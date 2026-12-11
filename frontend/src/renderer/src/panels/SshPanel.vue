@@ -546,7 +546,8 @@ async function pickKeyFile(): Promise<void> {
 .ssh-panel .sessions { display:flex; flex-direction:column; padding:10px 10px 12px; overflow:hidden; background:var(--el-bg-color-overlay); }
 .ssh-panel .term-col { gap:0; }
 .ssh-panel .term-opts { padding:7px 14px; flex-wrap:wrap; background:var(--el-bg-color-overlay); border-bottom:1px solid var(--el-border-color-lighter); }
-.ssh-panel .term-col :deep(.term) { border:0; border-radius:0; box-shadow:none; padding:12px 14px; }
+.ssh-panel .term-col :deep(.term) { border:0; border-radius:0; box-shadow:none; padding:0; }
+.ssh-panel .term-col :deep(.term .xterm) { padding:12px 14px; }
 .ssh-display-settings { display:flex; flex-wrap:wrap; gap:8px; }
 
 .ssh-panel {

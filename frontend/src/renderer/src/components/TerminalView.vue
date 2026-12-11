@@ -848,8 +848,13 @@ defineExpose({ write, info, clear, reset, resync, resetVtState, focus, openSearc
   overflow: hidden;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
-  padding: 6px 8px;
+  /* 内边距不放在容器上：FitAddon 只扣除 xterm 元素自身的 padding，容器 padding 会让行数算多导致底部文字被截断/压到底栏下方 */
+  padding: 0;
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+.term :deep(.xterm) {
+  padding: 6px 8px;
 }
 
 .term :deep(.xterm .xterm-viewport) {

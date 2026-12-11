@@ -201,6 +201,8 @@ let historyDraft = ''
 
 function recallSendHistory(event: KeyboardEvent, direction: 1 | -1): void {
   if (event.isComposing || !history.value.length) return
+  // 多行文本时上下键用于光标移动，不切换历史
+  if (sendText.value.includes('\n')) return
   event.preventDefault()
   const next = stepSendHistory(history.value, direction, {
     index: historyIndex, draft: historyDraft, text: sendText.value
@@ -250,6 +252,57 @@ const autoLog = ref(true)
 const showTime = ref(false)
 /** 收发编码：串口线上无编码约定，多数嵌入式设备输出 GBK；切换对打开中的会话即时生效 */
 const encoding = ref<SerialEncoding>('utf8')
+/** 接收以 HEX 十六进制显示（嵌入式查看原始字节；重启记忆） */
+const hexView = ref(false)
+function onHexViewChange(): void {
+  if (config.value) config.value.hexView = hexView.value
+  void persistConfig().catch(() => {})
+  window.api.invoke('serial', 'hex:set', props.panelId, { enabled: hexView.value }).catch(() => {})
+  termView.value?.info(t(hexView.value ? 'serialUi.hexViewOn' : 'serialUi.hexViewOff'))
+}
+
+// ---------- 发送区高度（可拖拽，与终端显示区联动；记忆到 localStorage） ----------
+const SEND_AREA_KEY = 'devkit.serial.sendArea.v1'
+const DEFAULT_SEND_AREA_H = 104
+const sendAreaH = ref(DEFAULT_SEND_AREA_H)
+const sendDragging = ref(false)
+const termColRef = ref<HTMLElement | null>(null)
+try {
+  const saved = Number(localStorage.getItem(SEND_AREA_KEY))
+  if (Number.isFinite(saved) && saved >= 84) sendAreaH.value = Math.min(520, Math.round(saved))
+} catch { /* ignore */ }
+
+function startSendResize(e: PointerEvent): void {
+  if (e.button !== 0) return
+  e.preventDefault()
+  const startY = e.clientY
+  const startH = sendAreaH.value
+  const colH = termColRef.value?.clientHeight ?? 700
+  const maxH = Math.max(140, Math.floor(colH * 0.7))
+  sendDragging.value = true
+  document.body.style.cursor = 'row-resize'
+  document.body.style.userSelect = 'none'
+  const onMove = (ev: PointerEvent): void => {
+    sendAreaH.value = Math.max(84, Math.min(maxH, Math.round(startH + (startY - ev.clientY))))
+  }
+  const onUp = (): void => {
+    sendDragging.value = false
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    try { localStorage.setItem(SEND_AREA_KEY, String(sendAreaH.value)) } catch { /* ignore */ }
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+}
+
+function resetSendArea(): void {
+  sendAreaH.value = DEFAULT_SEND_AREA_H
+  try { localStorage.setItem(SEND_AREA_KEY, String(DEFAULT_SEND_AREA_H)) } catch { /* ignore */ }
+}
 function onEncodingChange(): void {
   if (config.value) {
     config.value.encoding = encoding.value
@@ -443,6 +496,7 @@ onMounted(async () => {
   autoLog.value = config.value.autoLog !== false
   showTime.value = config.value.showTime === true
   encoding.value = config.value.encoding ?? 'utf8'
+  hexView.value = config.value.hexView === true
   if (config.value.sidebarWidth) sidebarWidth.value = config.value.sidebarWidth
   sidebarHidden.value = config.value.sidebarHidden === true
   termView.value?.info(t('serialUi.readyInfo'))
@@ -526,7 +580,7 @@ async function openPort(): Promise<void> {
   // 上个会话可能停在备用屏里（vi/top 被打断）或残留模式未复位：拉回主屏+软复位，
   // 但不碰回滚内容（设备随后自己发的清屏仍会按正常 VT 语义执行）
   termView.value?.resetVtState()
-  const res = (await window.api.invoke('serial', 'open', props.panelId, requested).catch((error: unknown) => ({
+  const res = (await window.api.invoke('serial', 'open', props.panelId, { ...requested, hexView: hexView.value }).catch((error: unknown) => ({
     ok: false, error: String(error)
   }))) as { ok: boolean; error?: string }
   opening.value = false
@@ -744,6 +798,7 @@ async function persistConfig(nextParams: SerialParams = params): Promise<void> {
     autoLog: autoLog.value,
     showTime: showTime.value,
     encoding: encoding.value,
+    hexView: hexView.value,
     sidebarWidth: sidebarWidth.value,
     sidebarHidden: sidebarHidden.value
   }
@@ -940,12 +995,19 @@ async function deletePreset(): Promise<void> {
 
       <!-- 终端 + 发送（点进去或键盘聚焦进来，即成为共享快捷命令栏的发送目标） -->
       <div
+        ref="termColRef"
         class="term-col"
         @pointerdown="activateTermMacroTarget(props.panelId)"
         @focusin="activateTermMacroTarget(props.panelId)"
       >
         <div class="term-opts" role="group" :aria-label="t('serialUi.termActionsAria')">
           <div class="term-group" role="group" :aria-label="t('serialUi.termOutputAria')">
+            <el-tooltip :content="t('serialUi.viewModeTooltip')" placement="bottom">
+              <el-radio-group v-model="hexView" size="small" class="view-mode" @change="onHexViewChange">
+                <el-radio-button :value="false">{{ t('serialUi.viewText') }}</el-radio-button>
+                <el-radio-button :value="true">{{ t('serialUi.viewHex') }}</el-radio-button>
+              </el-radio-group>
+            </el-tooltip>
             <el-button size="small" text :icon="Search" :title="t('serialUi.findTitle')" @click="openTermSearch">{{ t('serialUi.find') }}</el-button>
             <el-button size="small" text @click="clearTerm">{{ t('serialUi.clear') }}</el-button>
           </div>
@@ -1043,30 +1105,74 @@ async function deletePreset(): Promise<void> {
           <el-button v-if="transferring" size="small" text type="danger" @click="cancelTransfer">{{ t('serialUi.cancelTransfer') }}</el-button>
         </div>
 
-        <div class="send-bar">
-          <el-select
-            v-model="sendMode"
-            size="small"
-            style="width: 82px"
-            :disabled="loopOn"
-          >
-            <el-option value="ascii" label="ASCII" />
-            <el-option value="hex" label="HEX" />
-          </el-select>
-          <el-select
-            v-model="sendNewline"
-            size="small"
-            style="width: 92px"
-            :disabled="loopOn"
-          >
-            <el-option value="none" :label="t('serialUi.noNewline')" />
-            <el-option value="crlf" label="CRLF" />
-            <el-option value="lf" label="LF" />
-            <el-option value="cr" label="CR" />
-          </el-select>
+        <!-- 可拖拽分隔条：调节发送区高度，上方终端显示区自动联动伸缩（双击恢复默认） -->
+        <div
+          class="send-split"
+          :class="{ active: sendDragging }"
+          :title="t('serialUi.sendSplitTitle')"
+          @pointerdown="startSendResize"
+          @dblclick="resetSendArea"
+        >
+          <span class="send-split-grip" />
+        </div>
+
+        <div class="send-bar" :style="{ height: `${sendAreaH}px` }">
+          <div class="send-toolbar">
+            <el-select
+              v-model="sendMode"
+              size="small"
+              style="width: 82px"
+              :disabled="loopOn"
+            >
+              <el-option value="ascii" label="ASCII" />
+              <el-option value="hex" label="HEX" />
+            </el-select>
+            <el-select
+              v-model="sendNewline"
+              size="small"
+              style="width: 92px"
+              :disabled="loopOn"
+            >
+              <el-option value="none" :label="t('serialUi.noNewline')" />
+              <el-option value="crlf" label="CRLF" />
+              <el-option value="lf" label="LF" />
+              <el-option value="cr" label="CR" />
+            </el-select>
+            <el-dropdown trigger="click" :disabled="!history.length || loopOn" @command="(cmd: string) => (sendText = cmd)">
+              <el-button size="small" :icon="Clock" :disabled="!history.length || loopOn" :aria-label="t('serialUi.sendHistoryAria')" />
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item v-for="h in history" :key="h" :command="h">{{ h.slice(0, 60) }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <span class="send-spacer" />
+            <!-- 定时发送：默认收起，点「定时」展开 -->
+            <template v-if="loopPanel && !loopOn">
+              <el-input-number
+                v-model="loopPeriod"
+                :min="20"
+                :step="100"
+                size="small"
+                style="width: 100px"
+              />
+              <el-button size="small" @click="startLoop">{{ t('serialUi.loop') }}</el-button>
+            </template>
+            <el-tooltip :content="t('serialUi.timedSendTooltip')" placement="top">
+              <el-button
+                size="small"
+                :type="loopOn ? 'danger' : loopPanel ? 'warning' : 'default'"
+                @click="loopOn ? stopLoop() : (loopPanel = !loopPanel)"
+              >
+                {{ loopOn ? t('serialUi.stopLoop') : t('serialUi.timed') }}
+              </el-button>
+            </el-tooltip>
+            <el-button type="primary" size="small" :disabled="!open || loopOn" @click="send">{{ t('serialUi.send') }}</el-button>
+          </div>
           <el-input
             v-model="sendText"
-            size="small"
+            type="textarea"
+            resize="none"
             class="send-input mono"
             :aria-label="t('serialUi.sendContentAria')"
             :placeholder="sendMode === 'hex' ? t('serialUi.sendPlaceholderHex') : t('serialUi.sendPlaceholderAscii')"
@@ -1076,39 +1182,7 @@ async function deletePreset(): Promise<void> {
             @keydown.down.exact="recallSendHistory($event, -1)"
             @keydown.enter.exact="sendFromKeyboard"
             @keydown.ctrl.enter="sendFromKeyboard"
-          >
-            <template #suffix>
-              <el-dropdown trigger="click" :disabled="!history.length || loopOn" @command="(cmd: string) => (sendText = cmd)">
-                <el-button text size="small" :icon="Clock" :disabled="!history.length || loopOn" :aria-label="t('serialUi.sendHistoryAria')" />
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item v-for="h in history" :key="h" :command="h">{{ h.slice(0, 60) }}</el-dropdown-item>
-                  </el-dropdown-menu>
-                </template>
-              </el-dropdown>
-            </template>
-          </el-input>
-          <el-button type="primary" size="small" :disabled="!open || loopOn" @click="send">{{ t('serialUi.send') }}</el-button>
-          <!-- 定时发送：默认收起，点「定时」展开 -->
-          <el-tooltip :content="t('serialUi.timedSendTooltip')" placement="top">
-            <el-button
-              size="small"
-              :type="loopOn ? 'danger' : loopPanel ? 'warning' : 'default'"
-              @click="loopOn ? stopLoop() : (loopPanel = !loopPanel)"
-            >
-              {{ loopOn ? t('serialUi.stopLoop') : t('serialUi.timed') }}
-            </el-button>
-          </el-tooltip>
-          <template v-if="loopPanel && !loopOn">
-            <el-input-number
-              v-model="loopPeriod"
-              :min="20"
-              :step="100"
-              size="small"
-              style="width: 100px"
-            />
-            <el-button size="small" @click="startLoop">{{ t('serialUi.loop') }}</el-button>
-          </template>
+          />
         </div>
       </div>
     </div>
@@ -1199,8 +1273,10 @@ async function deletePreset(): Promise<void> {
 .conn-preset-row { display:flex; gap:4px; }
 .conn-preset-row .el-select { flex:1; min-width:0; }
 .conn-save-as-field { grid-column:1/-1; }
-.term-col { flex:1; display:flex; flex-direction:column; min-width:0; }
-.term-col :deep(.term) { border:0; border-radius:0; box-shadow:none; padding:12px 14px; }
+.term-col { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
+/* 内边距必须放在 .xterm 自身上：FitAddon 只会扣除 xterm 元素的 padding，容器 padding 会被计入可用高度，导致最后几行被压到发送栏下面（重叠/截断） */
+.term-col :deep(.term) { border:0; border-radius:0; box-shadow:none; padding:0; }
+.term-col :deep(.term .xterm) { padding:12px 14px; }
 .term-col :deep(.search-bar) { margin:0; border-radius:0; border-width:0 0 1px; }
 .term-opts, .term-group { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
 .term-opts { padding:7px 14px; background:var(--el-bg-color-overlay); border-bottom:1px solid var(--el-border-color-lighter); }
@@ -1209,11 +1285,18 @@ async function deletePreset(): Promise<void> {
 .term-opts :deep(.el-button) { margin:0; }
 .term-opts :is(.display-action, .stop-recording) { margin-inline-start:auto !important; }
 .term-opts .stop-recording + .display-action { margin-inline-start:0 !important; }
+.view-mode { margin-inline-end:2px; }
 .display-settings { display:grid; grid-template-columns:auto 1fr; align-items:center; gap:8px; }
 .display-settings :deep(.el-select) { width:100% !important; }
-.send-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 14px; background:var(--el-bg-color-overlay); border-top:1px solid var(--el-border-color-lighter); }
-.send-bar :deep(.el-button) { margin:0; }
-.send-input { flex:1; min-width:135px; }
+.send-split { flex:0 0 8px; display:flex; align-items:center; justify-content:center; cursor:row-resize; user-select:none; touch-action:none; background:var(--el-bg-color-overlay); border-top:1px solid var(--el-border-color-lighter); }
+.send-split-grip { width:44px; height:3px; border-radius:999px; background:var(--el-border-color); transition:background-color .15s ease, width .15s ease; }
+.send-split:hover .send-split-grip, .send-split.active .send-split-grip { width:68px; background:var(--el-color-primary); }
+.send-bar { flex:none; display:flex; flex-direction:column; gap:6px; box-sizing:border-box; max-height:70%; min-height:84px; padding:2px 14px 10px; background:var(--el-bg-color-overlay); overflow:hidden; }
+.send-toolbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex:none; }
+.send-toolbar :deep(.el-button), .send-toolbar :deep(.el-dropdown) { margin:0; }
+.send-spacer { flex:1; }
+.send-input { flex:1; min-height:0; display:flex; }
+.send-input :deep(.el-textarea__inner) { height:100% !important; min-height:0; }
 .serial-status { display:flex; justify-content:flex-end; gap:16px; padding:7px 16px; font-size:12px; color:var(--el-text-color-secondary); border-top:1px solid var(--el-border-color-lighter); }
 .serial-status-summary { margin-inline-end:auto; }
 .serial-status b { font-family:var(--font-mono); }
