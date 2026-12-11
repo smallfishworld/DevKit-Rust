@@ -211,12 +211,17 @@ export function useTermMacros() {
     if (recording.value) recordCmdStep(text, mode, crlf)
   }
 
-  /** 保存宏（新增或原位替换） */
+  /** 保存宏（新增或原位替换），并同步登记其所属分组 */
   async function saveCmd(draft: QuickCmd, editIdx: number): Promise<void> {
+    const grp = (draft.group ?? '').trim()
+    const normalized: QuickCmd = { ...draft, group: grp }
+    if (grp && !groups.value.some((g) => g.trim() === grp)) {
+      groups.value = [...groups.value, grp]
+    }
     if (editIdx >= 0) {
-      quickCmds.value[editIdx] = draft
+      quickCmds.value[editIdx] = normalized
     } else {
-      quickCmds.value = [...quickCmds.value.filter((c) => c.name !== draft.name), draft]
+      quickCmds.value = [...quickCmds.value.filter((c) => c.name !== normalized.name), normalized]
     }
     await persist()
   }
@@ -270,13 +275,17 @@ export function useTermMacros() {
       error?: string
     }
     if (!res.ok || !res.list) return { ok: false, code: res.code, error: res.error ?? i18n.global.t('quickCmdUi.importFailed') }
-    // 合并：同名（含分组）覆盖旧宏，其余追加到列表末尾
+    // 合并：同名（含分组）覆盖旧宏，其余追加到列表末尾，并登记导入的分组
     const next = [...quickCmds.value]
+    const nextGroups = [...groups.value]
     for (const c of res.list) {
+      const grp = (c.group ?? '').trim()
+      if (grp && !nextGroups.some((g) => g.trim() === grp)) nextGroups.push(grp)
       const idx = next.findIndex((x) => x.name === c.name)
       if (idx >= 0) next[idx] = c
       else next.push(c)
     }
+    groups.value = nextGroups
     quickCmds.value = next
     await persist()
     return { ok: true, count: res.list.length, source: res.source }

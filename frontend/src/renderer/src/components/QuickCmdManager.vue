@@ -217,7 +217,7 @@ function isGroupExpanded(name: string): boolean {
   return Boolean(searchQuery.value.trim()) || !collapsed.value.has(name)
 }
 
-/** 全部可选分组（编辑弹窗下拉）：命令上的分组 + 已声明的空分组 */
+/** 全部可选分组（编辑弹窗自动补全）：命令上的分组 + 已声明的空分组 */
 const groupNames = computed(() =>
   Array.from(
     new Set([
@@ -226,6 +226,14 @@ const groupNames = computed(() =>
     ])
   )
 )
+
+function queryGroupSuggestions(query: string, cb: (items: { value: string }[]) => void): void {
+  const q = query.trim().toLowerCase()
+  const matched = groupNames.value
+    .filter((g) => !q || g.toLowerCase().includes(q))
+    .map((value) => ({ value }))
+  cb(matched)
+}
 
 function toggleGroup(name: string): void {
   const next = new Set(collapsed.value)
@@ -946,17 +954,14 @@ async function onImport(): Promise<void> {
           <el-input v-model="cmdDraft.name" :placeholder="t('quickCmdUi.cmdNamePlaceholder')" />
         </el-form-item>
         <el-form-item :label="t('quickCmdUi.fieldGroup')">
-          <el-select
+          <el-autocomplete
             v-model="cmdDraft.group"
-            filterable
-            allow-create
-            default-first-option
+            :fetch-suggestions="queryGroupSuggestions"
+            :trigger-on-focus="true"
             clearable
             :placeholder="t('quickCmdUi.groupSelectPlaceholder')"
             style="width: 100%"
-          >
-            <el-option v-for="g in groupNames" :key="g" :value="g" :label="g" />
-          </el-select>
+          />
         </el-form-item>
       </el-form>
       <div class="steps-head">

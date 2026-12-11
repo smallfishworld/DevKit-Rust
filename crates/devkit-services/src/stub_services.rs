@@ -38,7 +38,12 @@ impl ToolService for QuickCmdsService {
                         .and_then(Value::as_array)
                         .map(|a| !a.is_empty())
                         .unwrap_or(false);
-                    if !has_list {
+                    let has_groups = cur
+                        .get("groups")
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    if !has_list && !has_groups {
                         // 兼容旧版 Electron config.json 的 camelCase 节名 `quickCmds`
                         let legacy = self.store.get_section("quickCmds", Value::Null).await;
                         if legacy.is_object() {
