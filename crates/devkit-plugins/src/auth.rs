@@ -1,10 +1,13 @@
 use anyhow::{anyhow, Result};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
+
+const DEFAULT_AUTH_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0 DevKit/0.1.1";
 
 /// 进程内存受控 Cookie 缓存：当独立分区登录窗关闭后仍可安全复用于同源代发，绝不落盘或暴露给插件
 #[derive(Default)]
@@ -83,6 +86,21 @@ impl AuthScope {
         })
     }
 
+    /// 对齐原版 DevKit 的分区哈希键：按排序后的允许来源计算 SHA-256 前 24 位十六进制，
+    /// 保证同源登录态跨实例/重启稳定复用，且始终为合法目录名与 Tauri 窗口标签。
+    pub fn partition_key(&self) -> String {
+        let mut sorted = self.allowed_origins.clone();
+        sorted.sort();
+        let joined = sorted.join("\n");
+        let digest = Sha256::digest(joined.as_bytes());
+        let mut hex = String::with_capacity(24);
+        for b in &digest[..12] {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+
     pub fn validate_request_target(
         &self,
         target_url: &str,
@@ -159,10 +177,30 @@ impl AuthSessionHost {
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
             .map_err(|_| anyhow!("不支持的 HTTP 方法: {}", req.method))?;
 
+        let has_header = |name: &str| -> bool {
+            req.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(name))
+        };
+        let target_origin = target.origin().ascii_serialization();
+
         let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(15_000).clamp(1_000, 300_000));
         let mut builder = self.client.request(method, target).timeout(timeout);
         for (k, v) in &req.headers {
             builder = builder.header(k.as_str(), v.as_str());
+        }
+        // 对齐原版 DevKit auth.ts 默认请求头（Origin / Referer / User-Agent / POST JSON Content-Type）
+        if !has_header("origin") {
+            builder = builder.header("Origin", target_origin);
+        }
+        if !has_header("referer") {
+            builder = builder.header("Referer", &scope.login_url);
+        }
+        if !has_header("user-agent") {
+            builder = builder.header("User-Agent", DEFAULT_AUTH_USER_AGENT);
+        }
+        if req.body.is_some() && !has_header("content-type") {
+            builder = builder.header("Content-Type", "application/json");
         }
         if !cookie_pairs.is_empty() {
             let cookie_header = cookie_pairs

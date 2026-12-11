@@ -104,6 +104,45 @@ impl InstalledPluginRecord {
     }
 }
 
+/// 对齐原版 DevKit `applyDefaults`：根据插件 `manifest.configSchema` 递归补全顶层、嵌套对象与对象数组项的默认值
+fn apply_schema_defaults(value: Value, schema: &Value) -> Value {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return value;
+    };
+    let mut out = match value {
+        Value::Object(map) => map,
+        other => return other,
+    };
+    for (key, child_schema) in props {
+        if !out.contains_key(key) {
+            if let Some(default_val) = child_schema.get("default") {
+                out.insert(key.clone(), default_val.clone());
+            }
+        }
+        if let Some(current) = out.get_mut(key) {
+            let child_type = child_schema.get("type").and_then(Value::as_str);
+            if child_type == Some("object") && current.is_object() {
+                let owned = std::mem::replace(current, Value::Null);
+                *current = apply_schema_defaults(owned, child_schema);
+            } else if child_type == Some("array") {
+                if let (Some(arr), Some(items_schema)) =
+                    (current.as_array_mut(), child_schema.get("items"))
+                {
+                    if items_schema.get("type").and_then(Value::as_str) == Some("object") {
+                        for entry in arr.iter_mut() {
+                            if entry.is_object() {
+                                let owned = std::mem::replace(entry, Value::Null);
+                                *entry = apply_schema_defaults(owned, items_schema);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 struct ActiveBinding {
     instance_id: String,
     plugin_id: String,
@@ -113,6 +152,7 @@ struct ActiveBinding {
     capabilities: HashSet<String>,
     state: String,
     last_error: Option<String>,
+    value: Option<Value>,
     host: Arc<AsyncPluginHost>,
     bg_tasks: Vec<JoinHandle<()>>,
 }
@@ -139,7 +179,8 @@ impl ActiveBinding {
             "connectionId": self.connection_id,
             "bound": bound,
             "state": self.state,
-            "error": self.last_error
+            "error": self.last_error,
+            "value": self.value
         })
     }
 }
@@ -314,6 +355,29 @@ impl PluginsService {
         panel_id: Option<&str>,
         error: Option<&str>,
     ) {
+        Self::emit_status_with_value(
+            sink,
+            instance_id,
+            plugin_id,
+            transport,
+            state,
+            panel_id,
+            error,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_status_with_value(
+        sink: &Arc<dyn EventSink>,
+        instance_id: &str,
+        plugin_id: &str,
+        transport: Option<Transport>,
+        state: &str,
+        panel_id: Option<&str>,
+        error: Option<&str>,
+        value: Option<&Value>,
+    ) {
         let bound = state != "stopped" && state != "error";
         let payload = json!({
             "instanceId": instance_id,
@@ -322,7 +386,8 @@ impl PluginsService {
             "state": state,
             "bound": bound,
             "panelId": panel_id.unwrap_or(""),
-            "error": error
+            "error": error,
+            "value": value
         });
         sink.emit(ToolEvent {
             tool: "plugins".into(),
@@ -585,6 +650,7 @@ impl PluginsService {
         // 后台任务 1：插件日志 & 状态事件转发
         let logs_ref = self.logs.clone();
         let sink_out = self.sink.clone();
+        let bindings_out = self.bindings.clone();
         let inst_out = instance_id.to_string();
         let panel_out = panel_id.to_string();
         let plugin_out = plugin.manifest.id.clone();
@@ -602,7 +668,27 @@ impl PluginsService {
                         )
                         .await;
                     }
-                    HostPluginOutput::State(_v) => {}
+                    HostPluginOutput::State(v) => {
+                        let (cur_state, cur_err) = {
+                            let mut map = bindings_out.lock().await;
+                            if let Some(b) = map.get_mut(&inst_out) {
+                                b.value = Some(v.clone());
+                                (b.state.clone(), b.last_error.clone())
+                            } else {
+                                ("ready".to_string(), None)
+                            }
+                        };
+                        Self::emit_status_with_value(
+                            &sink_out,
+                            &inst_out,
+                            &plugin_out,
+                            Some(transport),
+                            &cur_state,
+                            Some(&panel_out),
+                            cur_err.as_deref(),
+                            Some(&v),
+                        );
+                    }
                     HostPluginOutput::Fatal(msg) => {
                         Self::append_log_to(
                             &logs_ref,
@@ -662,9 +748,11 @@ impl PluginsService {
             }
         });
 
+        let normalized_config =
+            apply_schema_defaults(inst.config.clone(), &plugin.manifest.config_schema);
         let launch = AsyncPluginLaunch {
             source,
-            config: inst.config.clone(),
+            config: normalized_config,
             session: json!({
                 "transport": transport_str,
                 "panelId": panel_id,
@@ -774,6 +862,7 @@ impl PluginsService {
             capabilities,
             state: "ready".into(),
             last_error: None,
+            value: None,
             host,
             bg_tasks: vec![out_task, rpc_task, rx_task],
         };
@@ -1181,6 +1270,13 @@ impl ToolService for PluginsService {
                         .and_then(Value::as_str)
                         .unwrap_or(&plugin_id)
                         .to_string();
+                    let raw_config = inner.get("config").cloned().unwrap_or_else(|| json!({}));
+                    let plugins = self.load_plugins().await;
+                    let config = plugins
+                        .iter()
+                        .find(|p| p.manifest.id == plugin_id)
+                        .map(|p| apply_schema_defaults(raw_config.clone(), &p.manifest.config_schema))
+                        .unwrap_or(raw_config);
                     let rec = PluginInstanceRecord {
                         id: id.clone(),
                         plugin_id,
@@ -1191,7 +1287,7 @@ impl ToolService for PluginsService {
                             .get("autoEnabled")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
-                        config: inner.get("config").cloned().unwrap_or_else(|| json!({})),
+                        config,
                         config_version: 2,
                     };
                     let mut list = self.load_instances().await;

@@ -9,7 +9,7 @@ use devkit_services::{
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
 
 struct TauriHostUiBridge;
@@ -92,7 +92,9 @@ impl CookieProvider for TauriCookieProvider {
                 .into_iter()
                 .map(|c| (c.name().to_string(), c.value().to_string()))
                 .collect();
-            self.cache.update(partition_id, pairs.clone());
+            if !pairs.is_empty() {
+                self.cache.update(partition_id, pairs.clone());
+            }
             return Ok(pairs);
         }
         if let Some(cached) = self.cache.get(partition_id) {
@@ -110,15 +112,66 @@ fn read_json_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+struct ActiveLoginGuard {
+    active: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for ActiveLoginGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 struct TauriPluginAuthBridge {
     app: AppHandle,
     auth_host: Arc<AuthSessionHost>,
+    active_logins: Arc<Mutex<HashSet<String>>>,
 }
 
 impl TauriPluginAuthBridge {
+    /// 确保同源分区对应的托管登录 WebView 存在；返回 `true` 表示本次新创建了窗口。
+    /// 登录成功后仅隐藏窗口而不关闭，以持续复用该分区的实时 Cookie Store（支持不同路径/子域 Cookie）。
+    fn ensure_auth_window(
+        &self,
+        partition_key: &str,
+        login_url: &str,
+        title: &str,
+        visible: bool,
+    ) -> anyhow::Result<bool> {
+        let label = format!("auth-{partition_key}");
+        let parsed = Url::parse(login_url).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if let Some(existing) = self.app.get_webview_window(&label) {
+            if visible {
+                let _ = existing.set_title(title);
+                let _ = existing.navigate(parsed);
+                let _ = existing.show();
+                let _ = existing.set_focus();
+            }
+            return Ok(false);
+        }
+        let data_dir = self
+            .app
+            .path()
+            .app_data_dir()
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?
+            .join("auth-partitions")
+            .join(partition_key);
+        WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
+            .title(title)
+            .inner_size(960.0, 680.0)
+            .visible(visible)
+            .data_directory(data_dir)
+            .build()
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        Ok(true)
+    }
+
     async fn check_authenticated(
         &self,
-        partition_id: &str,
+        partition_key: &str,
         scope: &AuthScope,
         check: &Value,
     ) -> bool {
@@ -133,13 +186,16 @@ impl TauriPluginAuthBridge {
         let req = AuthProxyRequest {
             method: "GET".into(),
             url: check_url.to_string(),
-            headers: vec![("Accept".into(), "application/json, */*".into())],
+            headers: vec![
+                ("Accept".into(), "application/json, */*".into()),
+                ("Cache-Control".into(), "no-cache".into()),
+            ],
             body: None,
             timeout_ms: Some(8_000),
         };
         let Ok(resp) = self
             .auth_host
-            .proxy_request(&caps, scope, partition_id, req)
+            .proxy_request(&caps, scope, partition_key, req)
             .await
         else {
             return false;
@@ -164,10 +220,9 @@ impl TauriPluginAuthBridge {
 impl PluginAuthBridge for TauriPluginAuthBridge {
     fn login<'a>(
         &'a self,
-        partition_id: &'a str,
+        _partition_id: &'a str,
         options: Value,
     ) -> BoxFuture<'a, anyhow::Result<Value>> {
-        let partition_id = partition_id.to_string();
         Box::pin(async move {
             let login_url = options
                 .get("loginUrl")
@@ -186,59 +241,62 @@ impl PluginAuthBridge for TauriPluginAuthBridge {
                 .unwrap_or_default();
             let scope = AuthScope::validate(&login_url, &auth_origins)
                 .map_err(|e| anyhow::anyhow!(e))?;
+            let partition_key = scope.partition_key();
             let check = options.get("check").cloned().unwrap_or(Value::Null);
-
-            if !check.is_null() && self.check_authenticated(&partition_id, &scope, &check).await {
-                return Ok(serde_json::json!({ "ok": true, "authenticated": true }));
-            }
-
             let title = options
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("DevKit Login")
                 .to_string();
-            let label = format!("auth-{partition_id}");
-            if let Some(existing) = self.app.get_webview_window(&label) {
-                let _ = existing.show();
-                let _ = existing.set_focus();
-            } else {
-                let data_dir = self
-                    .app
-                    .path()
-                    .app_data_dir()
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?
-                    .join("auth-partitions")
-                    .join(&partition_id);
-                let parsed = Url::parse(&scope.login_url)
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
-                    .title(title)
-                    .inner_size(960.0, 680.0)
-                    .data_directory(data_dir)
-                    .build()
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+            let _guard = {
+                let mut active = self
+                    .active_logins
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("认证登录状态锁异常"))?;
+                if !active.insert(partition_key.clone()) {
+                    return Err(anyhow::anyhow!("该认证分区的登录窗口已打开，请完成当前登录"));
+                }
+                ActiveLoginGuard {
+                    active: self.active_logins.clone(),
+                    key: partition_key.clone(),
+                }
+            };
+
+            // 先静默加载持久化分区 Cookie 并检测是否已登录，避免已有登录态时反复弹窗
+            if !check.is_null() {
+                let created = self.ensure_auth_window(&partition_key, &scope.login_url, &title, false)?;
+                if created {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                if self.check_authenticated(&partition_key, &scope, &check).await {
+                    return Ok(serde_json::json!({ "ok": true, "authenticated": true }));
+                }
             }
+
+            self.ensure_auth_window(&partition_key, &scope.login_url, &title, true)?;
+            let label = format!("auth-{partition_key}");
 
             let timeout_ms = options
                 .get("timeoutMs")
                 .and_then(Value::as_u64)
                 .unwrap_or(180_000)
                 .clamp(5_000, 600_000);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
 
-            while std::time::Instant::now() < deadline {
+            while tokio::time::Instant::now() < deadline {
                 if self.app.get_webview_window(&label).is_none() {
                     return Err(anyhow::anyhow!("登录窗口已关闭，认证未完成"));
                 }
                 if !check.is_null()
-                    && self.check_authenticated(&partition_id, &scope, &check).await
+                    && self.check_authenticated(&partition_key, &scope, &check).await
                 {
                     if let Some(win) = self.app.get_webview_window(&label) {
-                        let _ = win.close();
+                        let _ = win.hide();
                     }
                     return Ok(serde_json::json!({ "ok": true, "authenticated": true }));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(900));
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
             }
             Err(anyhow::anyhow!("等待托管登录超时"))
         })
@@ -246,11 +304,10 @@ impl PluginAuthBridge for TauriPluginAuthBridge {
 
     fn request<'a>(
         &'a self,
-        partition_id: &'a str,
+        _partition_id: &'a str,
         capabilities: &'a HashSet<String>,
         options: Value,
     ) -> BoxFuture<'a, anyhow::Result<Value>> {
-        let partition_id = partition_id.to_string();
         let caps = capabilities.clone();
         Box::pin(async move {
             let login_url = options
@@ -269,15 +326,17 @@ impl PluginAuthBridge for TauriPluginAuthBridge {
                 .unwrap_or_default();
             let scope = AuthScope::validate(login_url, &auth_origins)
                 .map_err(|e| anyhow::anyhow!(e))?;
+            let partition_key = scope.partition_key();
             let url = options
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("auth.request 缺少 url"))?
                 .to_string();
+            // 对齐原版 DevKit auth.ts：未指定 method 时默认 POST
             let method = options
                 .get("method")
                 .and_then(Value::as_str)
-                .unwrap_or("GET")
+                .unwrap_or("POST")
                 .to_string();
             let headers: Vec<(String, String)> = options
                 .get("headers")
@@ -294,12 +353,22 @@ impl PluginAuthBridge for TauriPluginAuthBridge {
                 .map(ToOwned::to_owned);
             let timeout_ms = options.get("timeoutMs").and_then(Value::as_u64);
 
+            // 冷启动直接发起 auth.request 时静默拉起分区隐藏 WebView 以读取落盘 Cookie
+            let label = format!("auth-{partition_key}");
+            if self.app.get_webview_window(&label).is_none()
+                && self
+                    .ensure_auth_window(&partition_key, &scope.login_url, "DevKit Login", false)
+                    .unwrap_or(false)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+
             let resp = self
                 .auth_host
                 .proxy_request(
                     &caps,
                     &scope,
-                    &partition_id,
+                    &partition_key,
                     AuthProxyRequest {
                         method,
                         url,
@@ -480,8 +549,15 @@ fn auth_open_login_window(
     login_url: String,
 ) -> Result<String, String> {
     let scope = AuthScope::validate(&login_url, &[])?;
-    let label = format!("auth-{partition_id}");
+    let partition_key = if partition_id.trim().is_empty() {
+        scope.partition_key()
+    } else {
+        partition_id
+    };
+    let label = format!("auth-{partition_key}");
+    let parsed = Url::parse(&scope.login_url).map_err(|e| e.to_string())?;
     if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.navigate(parsed);
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(label);
@@ -491,8 +567,7 @@ fn auth_open_login_window(
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join("auth-partitions")
-        .join(&partition_id);
-    let parsed = Url::parse(&scope.login_url).map_err(|e| e.to_string())?;
+        .join(&partition_key);
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed))
         .title("DevKit Login")
         .inner_size(960.0, 680.0)
@@ -512,10 +587,15 @@ async fn auth_proxy_request(
     req: AuthProxyRequest,
 ) -> Result<AuthProxyResponse, String> {
     let scope = AuthScope::validate(&login_url, &auth_origins)?;
+    let partition_key = if partition_id.trim().is_empty() {
+        scope.partition_key()
+    } else {
+        partition_id
+    };
     let caps: HashSet<String> = ["auth.session".to_string()].into_iter().collect();
     state
         .auth_host
-        .proxy_request(&caps, &scope, &partition_id, req)
+        .proxy_request(&caps, &scope, &partition_key, req)
         .await
         .map_err(|e| e.to_string())
 }
@@ -581,6 +661,7 @@ pub fn run() {
             let auth_bridge = Arc::new(TauriPluginAuthBridge {
                 app: app.handle().clone(),
                 auth_host: auth_host.clone(),
+                active_logins: Arc::new(Mutex::new(HashSet::new())),
             });
             let registry = Arc::new(ServiceRegistry::with_bridges(
                 sink,
