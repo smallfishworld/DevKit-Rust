@@ -254,10 +254,7 @@ function cmdPreviewLine(cmd: QuickCmd): string {
   return cmd.steps.map(stepPreview).join(' → ')
 }
 
-function cmdKindBadge(cmd: QuickCmd): { text: string; tone: 'hex' | 'plugin' } | null {
-  if (cmd.steps.some((s) => s.type === 'plugin-action')) {
-    return { text: 'EXT', tone: 'plugin' }
-  }
+function cmdKindBadge(cmd: QuickCmd): { text: string; tone: 'hex' } | null {
   const first = cmd.steps[0]
   if (first?.type === 'cmd' && first.mode === 'hex') {
     return { text: 'HEX', tone: 'hex' }
@@ -810,7 +807,6 @@ async function onImport(): Promise<void> {
             <ArrowRight />
           </el-icon>
           <span class="grp-name">{{ g.name }}</span>
-          <span class="grp-count">{{ g.items.length }}</span>
           <span class="grp-actions">
             <button
               type="button"
@@ -1658,12 +1654,7 @@ async function onImport(): Promise<void> {
 }
 
 .cmd-item:hover .cmd-badge {
-  opacity: 0;
-}
-
-.cmd-badge.is-multi {
-  color: var(--el-color-primary);
-  background: color-mix(in srgb, var(--el-color-primary) 14%, transparent);
+  display: none;
 }
 
 .cmd-badge.is-hex {
@@ -1671,33 +1662,18 @@ async function onImport(): Promise<void> {
   background: rgba(245, 158, 11, 0.14);
 }
 
-.cmd-badge.is-plugin {
-  color: #a78bfa;
-  background: rgba(167, 139, 250, 0.15);
-}
-
-/* 悬浮操作胶囊：平滑渐入且不挤动标题布局 */
+/* 悬浮操作按钮组：采用 flex 占位，hover 时自动让位并截断标题，绝不与命令标题重叠 */
 .cmd-ops {
-  position: absolute;
-  top: 50%;
-  right: 3px;
-  transform: translateY(-50%);
-  display: inline-flex;
+  display: none;
+  flex: none;
   align-items: center;
   gap: 1px;
-  padding: 1px 3px;
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--el-bg-color-overlay) 94%, var(--el-fill-color) 6%);
-  border: 1px solid color-mix(in srgb, var(--el-border-color) 70%, transparent);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s ease;
+  margin-left: 2px;
 }
 
-.cmd-item:hover .cmd-ops {
-  opacity: 1;
-  pointer-events: auto;
+.cmd-item:hover .cmd-ops,
+.cmd-item:focus-within .cmd-ops {
+  display: inline-flex;
 }
 
 .mini-icon-btn {

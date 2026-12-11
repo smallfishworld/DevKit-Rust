@@ -310,7 +310,12 @@ function onPanelDragOver(e: DragEvent): void {
   align-items: center;
   gap: 4px;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   min-width: 0;
+}
+.bc-tabs::-webkit-scrollbar {
+  display: none;
 }
 .bc-tab {
   display: inline-flex;
@@ -339,8 +344,6 @@ function onPanelDragOver(e: DragEvent): void {
   background: var(--el-bg-color-page);
   border-color: var(--el-border-color-lighter);
   box-shadow: inset 0 2px 0 var(--el-color-primary);
-  margin-bottom: -1px;
-  padding-bottom: 1px;
 }
 .mode-switch {
   margin-bottom: 6px;

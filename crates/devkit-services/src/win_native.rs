@@ -287,7 +287,7 @@ mod win_impl {
         GetPixel, InvalidateRect, LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkMode,
         SetStretchBltMode, SetTextColor, StretchBlt, COLORONCOLOR, DT_LEFT, DT_SINGLELINE,
         DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
-        PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+        HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -372,10 +372,15 @@ mod win_impl {
         }
     }
 
-    // ---------- 原生 Win32 交互式全屏十字准星 + 15×15 实时放大镜取色器 ----------
+    // ---------- 原生 Win32 交互式全屏红色十字线 + 15×15 实时放大镜取色器（对齐原版 DevKit） ----------
     struct PickerState {
         overlay: HWND,
         hud: HWND,
+        cross_x: HWND,
+        cross_y: HWND,
+        snap_dc: HDC,
+        snap_bmp: HBITMAP,
+        snap_old_bmp: HGDIOBJ,
         cross_cursor: HCURSOR,
         cur_x: i32,
         cur_y: i32,
@@ -399,6 +404,19 @@ mod win_impl {
     const HUD_W: i32 = MAG_SIZE + HUD_PAD * 2; // 196px
     const HUD_H: i32 = HUD_PAD + MAG_SIZE + 8 + 64; // 260px
     const PICK_TIMER_ID: usize = 1;
+    // 原版 DevKit 标志性红色十字线 #ff3b30（COLORREF 为 BGR：0x00303BFF）
+    const CROSSHAIR_COLORREF: COLORREF = COLORREF(0x0030_3BFF);
+
+    fn sample_from_snap_dc(snap_dc: HDC, x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> RgbColor {
+        let sx = (x - vx).clamp(0, vw - 1);
+        let sy = (y - vy).clamp(0, vh - 1);
+        let raw = unsafe { GetPixel(snap_dc, sx, sy) }.0;
+        RgbColor {
+            r: (raw & 0xFF) as u8,
+            g: ((raw >> 8) & 0xFF) as u8,
+            b: ((raw >> 16) & 0xFF) as u8,
+        }
+    }
 
     fn compute_hud_pos(pt_x: i32, pt_y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
         let mut hx = pt_x + 24;
@@ -417,25 +435,45 @@ mod win_impl {
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
-        let color = sample_pixel_at(pt.x, pt.y).unwrap_or(RgbColor { r: 0, g: 0, b: 0 });
         PICKER_STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 let moved = st.cur_x != pt.x || st.cur_y != pt.y;
+                if !moved {
+                    return;
+                }
                 st.cur_x = pt.x;
                 st.cur_y = pt.y;
-                st.cur_color = color;
-                if moved {
-                    let (hx, hy) = compute_hud_pos(pt.x, pt.y, st.vx, st.vy, st.vw, st.vh);
-                    unsafe {
-                        let _ = MoveWindow(st.hud, hx, hy, HUD_W, HUD_H, true);
-                    }
-                }
-                // 持续刷新放大镜，确保屏幕动态画面也能实时放大预览
+                st.cur_color = sample_from_snap_dc(st.snap_dc, pt.x, pt.y, st.vx, st.vy, st.vw, st.vh);
+                let (hx, hy) = compute_hud_pos(pt.x, pt.y, st.vx, st.vy, st.vw, st.vh);
                 unsafe {
+                    let _ = MoveWindow(st.cross_x, st.vx, pt.y, st.vw, 1, true);
+                    let _ = MoveWindow(st.cross_y, pt.x, st.vy, 1, st.vh, true);
+                    let _ = MoveWindow(st.hud, hx, hy, HUD_W, HUD_H, true);
                     let _ = InvalidateRect(Some(st.hud), None, false);
                 }
             }
         });
+    }
+
+    unsafe extern "system" fn cross_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        if msg == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let brush = CreateSolidBrush(CROSSHAIR_COLORREF);
+            let _ = FillRect(hdc, &ps.rcPaint, brush);
+            let _ = DeleteObject(brush.into());
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
     unsafe extern "system" fn overlay_wnd_proc(
@@ -478,9 +516,13 @@ mod win_impl {
                 let _ = GetCursorPos(&mut pt);
                 PICKER_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
+                        let exact = sample_from_snap_dc(
+                            st.snap_dc, pt.x, pt.y, st.vx, st.vy, st.vw, st.vh,
+                        );
+                        let _ = ShowWindow(st.cross_x, SW_HIDE);
+                        let _ = ShowWindow(st.cross_y, SW_HIDE);
                         let _ = ShowWindow(st.hud, SW_HIDE);
                         let _ = ShowWindow(st.overlay, SW_HIDE);
-                        let exact = sample_pixel_at(pt.x, pt.y).unwrap_or(st.cur_color);
                         st.result = Some((pt.x, pt.y, exact));
                     }
                 });
@@ -531,12 +573,15 @@ mod win_impl {
         if msg == WM_PAINT {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let (cx, cy, color) = PICKER_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|s| (s.cur_x, s.cur_y, s.cur_color))
-                    .unwrap_or((0, 0, RgbColor { r: 0, g: 0, b: 0 }))
+            let snapshot_info = PICKER_STATE.with(|cell| {
+                cell.borrow().as_ref().map(|s| {
+                    (s.cur_x, s.cur_y, s.cur_color, s.snap_dc, s.vx, s.vy)
+                })
             });
+            let Some((cx, cy, color, snap_dc, vx, vy)) = snapshot_info else {
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            };
 
             // 双缓冲离屏绘制，杜绝移动闪烁
             let mem_dc = CreateCompatibleDC(Some(hdc));
@@ -557,22 +602,7 @@ mod win_impl {
             let _ = DeleteObject(bg.into());
             let _ = DeleteObject(border.into());
 
-            // 2. 抓取光标周围 15×15 原始屏幕像素并 12× 最近邻放大（不模糊）
-            let screen_dc = GetDC(Some(HWND::default()));
-            let snap_dc = CreateCompatibleDC(Some(screen_dc));
-            let snap_bmp = CreateCompatibleBitmap(screen_dc, MAG_GRID, MAG_GRID);
-            let old_snap = SelectObject(snap_dc, snap_bmp.into());
-            let _ = BitBlt(
-                snap_dc,
-                0,
-                0,
-                MAG_GRID,
-                MAG_GRID,
-                Some(screen_dc),
-                cx - MAG_HALF,
-                cy - MAG_HALF,
-                SRCCOPY,
-            );
+            // 2. 从预抓取的纯净屏幕快照直接 12× 最近邻放大 15×15 区域（不受十字线干扰、极速无闪烁）
             let _ = SetStretchBltMode(mem_dc, COLORONCOLOR);
             let _ = StretchBlt(
                 mem_dc,
@@ -581,16 +611,12 @@ mod win_impl {
                 MAG_SIZE,
                 MAG_SIZE,
                 Some(snap_dc),
-                0,
-                0,
+                cx - vx - MAG_HALF,
+                cy - vy - MAG_HALF,
                 MAG_GRID,
                 MAG_GRID,
                 SRCCOPY,
             );
-            SelectObject(snap_dc, old_snap);
-            let _ = DeleteObject(snap_bmp.into());
-            let _ = DeleteDC(snap_dc);
-            let _ = ReleaseDC(Some(HWND::default()), screen_dc);
 
             // 3. 像素网格线（1px 淡灰）
             let grid_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0034_2C26));
@@ -617,11 +643,11 @@ mod win_impl {
             let _ = FrameRect(mem_dc, &mag_rc, mag_frame);
             let _ = DeleteObject(mag_frame.into());
 
-            // 4. 中心目标像素双色高亮框（黑外框 + 亮蓝/白内框，深浅背景都清晰可见）
+            // 4. 中心目标像素红色高亮框（对齐原版 DevKit #ff3b30 风格）
             let cx0 = HUD_PAD + MAG_HALF * MAG_CELL;
             let cy0 = HUD_PAD + MAG_HALF * MAG_CELL;
-            let outer_reticle = CreateSolidBrush(COLORREF(0x0000_0000));
-            let inner_reticle = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let outer_reticle = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let inner_reticle = CreateSolidBrush(CROSSHAIR_COLORREF);
             let outer_rc = RECT {
                 left: cx0 - 1,
                 top: cy0 - 1,
@@ -749,6 +775,7 @@ mod win_impl {
             let hinst: HINSTANCE = hmod.into();
             let overlay_cls = w!("DevKitColorPickOverlay");
             let hud_cls = w!("DevKitColorPickHud");
+            let cross_cls = w!("DevKitColorPickCross");
             let cross_cursor = LoadCursorW(None, IDC_CROSS).unwrap_or_default();
 
             let wc_overlay = WNDCLASSW {
@@ -769,12 +796,35 @@ mod win_impl {
             };
             let _ = RegisterClassW(&wc_hud);
 
+            let wc_cross = WNDCLASSW {
+                lpfnWndProc: Some(cross_wnd_proc),
+                hInstance: hinst,
+                hCursor: cross_cursor,
+                lpszClassName: cross_cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc_cross);
+
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
-            let overlay = CreateWindowExW(
+            // 一次性抓取全虚拟屏纯净快照（十字线与放大镜绝不污染取色像素）
+            let screen_dc = GetDC(Some(HWND::default()));
+            let snap_dc = CreateCompatibleDC(Some(screen_dc));
+            let snap_bmp = CreateCompatibleBitmap(screen_dc, vw, vh);
+            let snap_old_bmp = SelectObject(snap_dc, snap_bmp.into());
+            let _ = BitBlt(snap_dc, 0, 0, vw, vh, Some(screen_dc), vx, vy, SRCCOPY);
+            let _ = ReleaseDC(Some(HWND::default()), screen_dc);
+
+            let cleanup_snap = |dc: HDC, bmp: HBITMAP, old: HGDIOBJ| {
+                SelectObject(dc, old);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+            };
+
+            let overlay = match CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 overlay_cls,
                 w!("DevKit Color Picker"),
@@ -787,18 +837,57 @@ mod win_impl {
                 None,
                 Some(hinst),
                 None,
-            )
-            .map_err(|e| anyhow!("创建取色遮罩窗口失败: {e}"))?;
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    cleanup_snap(snap_dc, snap_bmp, snap_old_bmp);
+                    return Err(anyhow!("创建取色遮罩窗口失败: {e}"));
+                }
+            };
 
             // Alpha = 1/255：肉眼完全透明且可截获鼠标左/右键，防止误点下层程序
             let _ = SetLayeredWindowAttributes(overlay, COLORREF(0), 1, LWA_ALPHA);
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let initial_color = sample_pixel_at(pt.x, pt.y).unwrap_or(RgbColor { r: 0, g: 0, b: 0 });
+            let initial_color = sample_from_snap_dc(snap_dc, pt.x, pt.y, vx, vy, vw, vh);
             let (hx, hy) = compute_hud_pos(pt.x, pt.y, vx, vy, vw, vh);
 
-            let hud = CreateWindowExW(
+            // 全屏 1px 红色水平/垂直十字参考线（对齐原版 DevKit #ff3b30 风格）
+            let cross_x = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                cross_cls,
+                w!("DevKit Cross X"),
+                WS_POPUP | WS_VISIBLE,
+                vx,
+                pt.y,
+                vw,
+                1,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap_or_default();
+            let cross_y = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                cross_cls,
+                w!("DevKit Cross Y"),
+                WS_POPUP | WS_VISIBLE,
+                pt.x,
+                vy,
+                1,
+                vh,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SetLayeredWindowAttributes(cross_x, COLORREF(0), 170, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(cross_y, COLORREF(0), 170, LWA_ALPHA);
+
+            let hud = match CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
                 hud_cls,
                 w!("DevKit Color HUD"),
@@ -811,16 +900,26 @@ mod win_impl {
                 None,
                 Some(hinst),
                 None,
-            )
-            .map_err(|e| {
-                let _ = DestroyWindow(overlay);
-                anyhow!("创建取色预览窗失败: {e}")
-            })?;
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = DestroyWindow(cross_x);
+                    let _ = DestroyWindow(cross_y);
+                    let _ = DestroyWindow(overlay);
+                    cleanup_snap(snap_dc, snap_bmp, snap_old_bmp);
+                    return Err(anyhow!("创建取色预览窗失败: {e}"));
+                }
+            };
 
             PICKER_STATE.with(|cell| {
                 *cell.borrow_mut() = Some(PickerState {
                     overlay,
                     hud,
+                    cross_x,
+                    cross_y,
+                    snap_dc,
+                    snap_bmp,
+                    snap_old_bmp,
                     cross_cursor,
                     cur_x: pt.x,
                     cur_y: pt.y,
@@ -833,12 +932,16 @@ mod win_impl {
                 });
             });
 
+            let _ = ShowWindow(cross_x, SW_SHOWNA);
+            let _ = ShowWindow(cross_y, SW_SHOWNA);
             let _ = ShowWindow(hud, SW_SHOWNA);
             let _ = SetForegroundWindow(overlay);
             let _ = SetCapture(overlay);
             SetCursor(Some(cross_cursor));
+            let _ = InvalidateRect(Some(cross_x), None, false);
+            let _ = InvalidateRect(Some(cross_y), None, false);
             let _ = InvalidateRect(Some(hud), None, false);
-            SetTimer(Some(overlay), PICK_TIMER_ID, 25, None);
+            SetTimer(Some(overlay), PICK_TIMER_ID, 20, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -848,11 +951,18 @@ mod win_impl {
 
             let _ = KillTimer(Some(overlay), PICK_TIMER_ID);
             let _ = ReleaseCapture();
+            let _ = DestroyWindow(cross_x);
+            let _ = DestroyWindow(cross_y);
             let _ = DestroyWindow(hud);
             let _ = DestroyWindow(overlay);
 
-            let picked = PICKER_STATE.with(|cell| cell.borrow_mut().take().and_then(|s| s.result));
-            Ok(picked)
+            let picked = PICKER_STATE.with(|cell| {
+                cell.borrow_mut().take().map(|s| {
+                    cleanup_snap(s.snap_dc, s.snap_bmp, s.snap_old_bmp);
+                    s.result
+                })
+            });
+            Ok(picked.flatten())
         }
     }
 
