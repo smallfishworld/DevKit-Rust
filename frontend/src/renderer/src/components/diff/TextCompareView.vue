@@ -263,7 +263,7 @@ function expandFold(ri: number): void {
 }
 
 // ---------- 虚拟滚动 ----------
-const ROW_H = 22
+const ROW_H = 24
 const OVERSCAN = 16
 const sbsBox = ref<HTMLElement | null>(null)
 const inlineBox = ref<HTMLElement | null>(null)
@@ -844,78 +844,127 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="bc-text-root">
-    <!-- BC 风格紧凑工具栏 -->
+    <!-- 现代化紧凑工具栏 -->
     <div class="opts-row bc-toolbar">
-      <el-button type="primary" size="small" :loading="busy" @click="run">{{ t('diffUi.compare') }}</el-button>
-      <el-button size="small" text :icon="Refresh" title="F5" @click="reloadFiles" />
+      <div class="tb-group">
+        <el-button type="primary" size="small" :loading="busy" @click="run">
+          {{ t('diffUi.compare') }}
+        </el-button>
+        <el-button size="small" plain :icon="Refresh" title="F5" @click="reloadFiles" />
+      </div>
 
-      <el-divider direction="vertical" />
-      <!-- BC 经典显示过滤组：All / Diffs / Same / Context + ≈ 忽略次要差异 -->
-      <el-radio-group v-model="displayFilter" size="small" class="bc-filter-grp">
-        <el-radio-button value="all" :title="t('diffUi.bcFilterAll')">*</el-radio-button>
-        <el-radio-button value="diffs" :title="t('diffUi.bcFilterDiffs')">≠</el-radio-button>
-        <el-radio-button value="same" :title="t('diffUi.bcFilterSame')">=</el-radio-button>
-        <el-radio-button value="context" :title="t('diffUi.foldSame')">≡</el-radio-button>
-      </el-radio-group>
-      <button
-        class="bc-toggle-btn"
-        :class="{ active: ignoreMinor }"
-        :title="t('diffUi.ignoreMinor')"
-        @click="ignoreMinor = !ignoreMinor"
-      >≈</button>
+      <span class="tb-sep" />
 
-      <el-divider direction="vertical" />
-      <!-- 差异导航 & 快捷复制 -->
-      <el-button size="small" text :icon="ArrowUp" :disabled="!liveBlocks.length" title="Shift+F7 / Alt+Up" @click="navBlock(-1)" />
-      <el-button size="small" text :icon="ArrowDown" :disabled="!liveBlocks.length" title="F7 / Alt+Down" @click="navBlock(1)" />
-      <span v-if="result" class="nav-count">
-        {{ liveBlocks.length === 0 ? t('diffUi.noDiff') : t('diffUi.navPos', { cur: cur + 1, total: liveBlocks.length }) }}
-      </span>
+      <!-- 显示过滤组：全部 / 仅差异 / 仅相同 / 折叠相同 + 忽略次要差异 -->
+      <div class="tb-group">
+        <el-radio-group v-model="displayFilter" size="small" class="bc-filter-grp">
+          <el-radio-button value="all" :title="t('diffUi.bcFilterAll')">{{ t('diffUi.bcFilterAll') }}</el-radio-button>
+          <el-radio-button value="diffs" :title="t('diffUi.bcFilterDiffs')">{{ t('diffUi.bcFilterDiffs') }}</el-radio-button>
+          <el-radio-button value="same" :title="t('diffUi.bcFilterSame')">{{ t('diffUi.bcFilterSame') }}</el-radio-button>
+          <el-radio-button value="context" :title="t('diffUi.foldSame')">{{ t('diffUi.foldSame') }}</el-radio-button>
+        </el-radio-group>
+        <button
+          type="button"
+          class="bc-toggle-btn"
+          :class="{ active: ignoreMinor }"
+          :title="t('diffUi.ignoreMinor')"
+          @click="ignoreMinor = !ignoreMinor"
+        >
+          ≈ {{ t('diffUi.ignoreMinor') }}
+        </button>
+      </div>
 
-      <el-divider direction="vertical" />
-      <!-- 规则弹窗（算法 + 空白 + 正则） -->
-      <el-popover placement="bottom-start" :width="290" trigger="click">
-        <template #reference>
-          <el-button size="small" text :icon="Setting">{{ t('diffUi.rulesBtn') }}</el-button>
-        </template>
-        <div class="rules-pop">
-          <div class="rules-label">{{ t('diffUi.bcAlgoLabel') }}</div>
-          <el-select v-model="algo" size="small" style="width: 100%">
-            <el-option value="patience" :label="t('diffUi.algoPatience')" />
-            <el-option value="myers" :label="t('diffUi.algoMyers')" />
-            <el-option value="unaligned" :label="t('diffUi.algoUnaligned')" />
-          </el-select>
-          <div class="rules-label">{{ t('diffUi.bcEncodingLabel') }}</div>
-          <el-select v-model="enc" size="small" style="width: 100%">
-            <el-option v-for="e in ENCODINGS" :key="e.value" :value="e.value" :label="e.label" />
-          </el-select>
-          <el-checkbox v-model="ignoreSpace" size="small">{{ t('diffUi.ignoreSpace') }}</el-checkbox>
-          <el-checkbox v-model="ignoreCase" size="small">{{ t('diffUi.ignoreCase') }}</el-checkbox>
-          <el-checkbox v-model="ignoreLeadingSpace" size="small" :disabled="ignoreSpace">{{ t('diffUi.ignoreLeadingSpace') }}</el-checkbox>
-          <el-checkbox v-model="ignoreTrailingSpace" size="small" :disabled="ignoreSpace">{{ t('diffUi.ignoreTrailingSpace') }}</el-checkbox>
-          <el-checkbox v-model="ignoreBlankLines" size="small">{{ t('diffUi.ignoreBlankLines') }}</el-checkbox>
-          <div class="rules-label">{{ t('diffUi.ignoreRegexLabel') }}</div>
-          <el-input v-model="ignoreRegex" size="small" class="mono" clearable :placeholder="t('diffUi.ignoreRegexPlaceholder')" />
-          <div v-if="anchors.length" class="rules-anchors">
-            <span>{{ t('diffUi.alignActiveCount', { count: anchors.length }) }}</span>
-            <el-button size="small" text type="danger" @click="clearAnchors">{{ t('diffUi.alignClearAll') }}</el-button>
-          </div>
+      <span class="tb-sep" />
+
+      <!-- 差异导航 + 实时增删计数 -->
+      <div class="tb-group">
+        <div class="nav-pill">
+          <button
+            type="button"
+            class="nav-pill-btn"
+            :disabled="!liveBlocks.length"
+            title="Shift+F7 / Alt+Up"
+            @click="navBlock(-1)"
+          >
+            <el-icon :size="12"><ArrowUp /></el-icon>
+          </button>
+          <span class="nav-count mono">
+            {{
+              !result
+                ? '0 / 0'
+                : liveBlocks.length === 0
+                  ? t('diffUi.noDiff')
+                  : `${cur + 1} / ${liveBlocks.length}`
+            }}
+          </span>
+          <button
+            type="button"
+            class="nav-pill-btn"
+            :disabled="!liveBlocks.length"
+            title="F7 / Alt+Down"
+            @click="navBlock(1)"
+          >
+            <el-icon :size="12"><ArrowDown /></el-icon>
+          </button>
         </div>
-      </el-popover>
 
-      <el-button size="small" text :icon="Search" title="Ctrl+F" @click="openFind" />
-      <el-button size="small" text @click="showEditors = !showEditors">
-        {{ showEditors ? t('diffUi.collapseEditors') : t('diffUi.editSource') }}
-      </el-button>
-      <el-checkbox v-model="inlineView" size="small">{{ t('diffUi.inlineView') }}</el-checkbox>
+        <div v-if="result" class="diff-summary-pills mono">
+          <span class="sum-pill is-del">−{{ result.del }}</span>
+          <span class="sum-pill is-add">+{{ result.add }}</span>
+        </div>
+      </div>
 
-      <span class="tb-right">
+      <!-- 右侧视图、规则与编辑动作 -->
+      <div class="tb-right">
+        <el-popover placement="bottom-end" :width="290" trigger="click">
+          <template #reference>
+            <el-button size="small" text :icon="Setting">{{ t('diffUi.rulesBtn') }}</el-button>
+          </template>
+          <div class="rules-pop">
+            <div class="rules-label">{{ t('diffUi.bcAlgoLabel') }}</div>
+            <el-select v-model="algo" size="small" style="width: 100%">
+              <el-option value="patience" :label="t('diffUi.algoPatience')" />
+              <el-option value="myers" :label="t('diffUi.algoMyers')" />
+              <el-option value="unaligned" :label="t('diffUi.algoUnaligned')" />
+            </el-select>
+            <div class="rules-label">{{ t('diffUi.bcEncodingLabel') }}</div>
+            <el-select v-model="enc" size="small" style="width: 100%">
+              <el-option v-for="e in ENCODINGS" :key="e.value" :value="e.value" :label="e.label" />
+            </el-select>
+            <el-checkbox v-model="ignoreSpace" size="small">{{ t('diffUi.ignoreSpace') }}</el-checkbox>
+            <el-checkbox v-model="ignoreCase" size="small">{{ t('diffUi.ignoreCase') }}</el-checkbox>
+            <el-checkbox v-model="ignoreLeadingSpace" size="small" :disabled="ignoreSpace">{{ t('diffUi.ignoreLeadingSpace') }}</el-checkbox>
+            <el-checkbox v-model="ignoreTrailingSpace" size="small" :disabled="ignoreSpace">{{ t('diffUi.ignoreTrailingSpace') }}</el-checkbox>
+            <el-checkbox v-model="ignoreBlankLines" size="small">{{ t('diffUi.ignoreBlankLines') }}</el-checkbox>
+            <div class="rules-label">{{ t('diffUi.ignoreRegexLabel') }}</div>
+            <el-input v-model="ignoreRegex" size="small" class="mono" clearable :placeholder="t('diffUi.ignoreRegexPlaceholder')" />
+            <div v-if="anchors.length" class="rules-anchors">
+              <span>{{ t('diffUi.alignActiveCount', { count: anchors.length }) }}</span>
+              <el-button size="small" text type="danger" @click="clearAnchors">{{ t('diffUi.alignClearAll') }}</el-button>
+            </div>
+          </div>
+        </el-popover>
+
+        <el-button size="small" text :icon="Search" title="Ctrl+F" @click="openFind" />
+        <el-button
+          size="small"
+          :type="showEditors ? 'primary' : 'default'"
+          :plain="showEditors"
+          :text="!showEditors"
+          @click="showEditors = !showEditors"
+        >
+          {{ showEditors ? t('diffUi.collapseEditors') : t('diffUi.editSource') }}
+        </el-button>
+        <el-checkbox v-model="inlineView" size="small" class="inline-chk">{{ t('diffUi.inlineView') }}</el-checkbox>
+
+        <span class="tb-sep" />
+
         <el-button size="small" text :disabled="!canUndo" title="Ctrl+Z" @click="doUndo">{{ t('diffUi.undo') }}</el-button>
         <el-button size="small" text :disabled="!canRedo" title="Ctrl+Y" @click="doRedo">{{ t('diffUi.redo') }}</el-button>
-        <el-button size="small" text :type="dirty ? 'primary' : 'default'" :disabled="!dirty" title="Ctrl+S" @click="save">
+        <el-button size="small" :type="dirty ? 'primary' : 'default'" :plain="dirty" :text="!dirty" :disabled="!dirty" title="Ctrl+S" @click="save">
           {{ t('diffUi.save') }}{{ dirty ? '*' : '' }}
         </el-button>
-      </span>
+      </div>
     </div>
 
     <!-- 快捷查找栏 -->
@@ -938,7 +987,7 @@ onBeforeUnmount(() => {
     <div class="path-row bc-pane-headers">
       <span class="hdr-map-cap" />
       <div class="pane-hdr" :class="{ 'drop-over': overLeft }">
-        <span class="pane-badge">L</span>
+        <span class="pane-badge is-left">L</span>
         <el-input
           v-model="leftPath"
           size="small"
@@ -971,7 +1020,7 @@ onBeforeUnmount(() => {
         <button class="swap-btn" :title="t('diffUi.swapSides')" @click="swapSides">⇄</button>
       </span>
       <div class="pane-hdr" :class="{ 'drop-over': overRight }">
-        <span class="pane-badge">R</span>
+        <span class="pane-badge is-right">R</span>
         <el-input
           v-model="rightPath"
           size="small"
@@ -1002,9 +1051,27 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="showEditors" class="editors">
-      <el-input v-model="left" type="textarea" :rows="6" class="mono" :placeholder="t('diffUi.leftEditorPlaceholder')" />
-      <el-input v-model="right" type="textarea" :rows="6" class="mono" :placeholder="t('diffUi.rightEditorPlaceholder')" />
+    <div v-if="showEditors" class="editors" :class="{ 'is-full': !result }">
+      <div class="editor-card" :class="{ 'drop-over': overLeft }">
+        <el-input
+          v-model="left"
+          type="textarea"
+          :rows="result ? 6 : 16"
+          resize="none"
+          class="mono editor-textarea"
+          :placeholder="t('diffUi.leftEditorPlaceholder')"
+        />
+      </div>
+      <div class="editor-card" :class="{ 'drop-over': overRight }">
+        <el-input
+          v-model="right"
+          type="textarea"
+          :rows="result ? 6 : 16"
+          resize="none"
+          class="mono editor-textarea"
+          :placeholder="t('diffUi.rightEditorPlaceholder')"
+        />
+      </div>
     </div>
 
     <div v-if="binaryHint" class="hint warn pad-h">{{ binaryHint }}</div>
@@ -1253,48 +1320,123 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .bc-text-root {
-  --bc-map-w: 18px;
-  --bc-no-w: 46px;
-  --bc-gap-w: 36px;
-  --bc-sb-thumb: rgba(144, 147, 153, 0.45);
+  --bc-map-w: 16px;
+  --bc-no-w: 48px;
+  --bc-gap-w: 38px;
+  --bc-sb-thumb: rgba(148, 163, 184, 0.35);
   --bc-sb-track: transparent;
   display: flex;
   flex-direction: column;
   block-size: 100%;
   min-block-size: 0;
   overflow: clip;
+  background: var(--el-bg-color-page);
 }
 .bc-toolbar {
   display: flex;
-  align-items: safe center;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
-  padding-block: 5px;
-  padding-inline: 8px;
-  background: var(--el-fill-color-lighter);
+  padding-block: 7px;
+  padding-inline: 12px;
+  background: var(--el-bg-color-overlay);
   border-block-end: 1px solid var(--el-border-color-lighter);
   flex-shrink: 0;
 }
+.tb-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tb-sep {
+  inline-size: 1px;
+  block-size: 16px;
+  background: var(--el-border-color-lighter);
+  flex-shrink: 0;
+}
 .bc-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   block-size: 24px;
-  padding-inline: 8px;
+  padding-inline: 9px;
   border: 1px solid var(--el-border-color);
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
-  color: var(--el-text-color-regular);
-  font-weight: 600;
+  color: var(--el-text-color-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
+  transition: all 0.14s ease;
+}
+.bc-toggle-btn:hover {
+  border-color: var(--el-color-primary);
+  color: var(--el-text-color-primary);
 }
 .bc-toggle-btn.active {
-  background: rgba(88, 166, 255, 0.22);
-  border-color: #58a6ff;
-  color: #58a6ff;
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #38bdf8;
+}
+.nav-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  block-size: 24px;
+  padding-inline: 3px;
+  border-radius: 6px;
+  background: var(--el-fill-color-darker);
+  border: 1px solid var(--el-border-color-lighter);
+}
+.nav-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 20px;
+  block-size: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+}
+.nav-pill-btn:hover:not(:disabled) {
+  background: var(--el-fill-color-dark);
+  color: var(--el-text-color-primary);
+}
+.nav-pill-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.diff-summary-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.sum-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  line-height: 1.4;
+}
+.sum-pill.is-del {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+}
+.sum-pill.is-add {
+  color: #4ade80;
+  background: rgba(74, 222, 128, 0.14);
+}
+.inline-chk {
+  margin-inline: 2px;
 }
 .tb-right {
   margin-inline-start: auto;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
 }
 .find-bar {
   display: flex;
@@ -1343,8 +1485,8 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: var(--bc-map-w) minmax(0, 1fr) var(--bc-gap-w) minmax(0, 1fr);
   align-items: stretch;
-  block-size: 30px;
-  background: var(--el-fill-color-extra-light);
+  block-size: 36px;
+  background: var(--el-fill-color-darker);
   border-block-end: 1px solid var(--el-border-color-lighter);
   overflow-y: auto;
   scrollbar-gutter: stable;
@@ -1361,37 +1503,45 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--el-fill-color-lighter);
+  background: var(--el-fill-color-darker);
   border-inline: 1px solid var(--el-border-color-lighter);
   box-sizing: border-box;
 }
 .pane-hdr {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   min-inline-size: 0;
-  padding-inline: 6px 4px;
+  padding-inline: 8px 6px;
   transition: background-color 0.15s ease;
 }
 .pane-hdr:focus-within {
-  background: var(--el-bg-color);
+  background: var(--el-bg-color-overlay);
 }
 .pane-hdr.drop-over {
   background: var(--el-color-primary-light-9);
   box-shadow: inset 0 0 0 1px var(--el-color-primary);
 }
 .pane-badge {
-  flex: 0 0 18px;
-  block-size: 18px;
-  line-height: 18px;
+  flex: 0 0 20px;
+  block-size: 20px;
+  line-height: 20px;
   text-align: center;
-  border-radius: 3px;
+  border-radius: 5px;
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 700;
   color: var(--el-text-color-secondary);
   background: var(--el-fill-color);
   user-select: none;
+}
+.pane-badge.is-left {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+}
+.pane-badge.is-right {
+  color: #4ade80;
+  background: rgba(74, 222, 128, 0.14);
 }
 .path-input {
   flex: 1 1 0;
@@ -1445,15 +1595,48 @@ onBeforeUnmount(() => {
 .editors {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  column-gap: var(--bc-gap-w);
-  padding-block: 6px;
-  padding-inline-start: calc(var(--bc-map-w) + 6px);
-  padding-inline-end: 6px;
+  column-gap: 12px;
+  padding: 10px 12px;
+  background: var(--el-bg-color-page);
   border-block-end: 1px solid var(--el-border-color-lighter);
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
   flex-shrink: 0;
+}
+.editors.is-full {
+  flex: 1 1 0;
+  min-block-size: 0;
+  border-block-end: none;
+}
+.editor-card {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--el-border-color-lighter);
+  background: var(--el-bg-color-overlay);
+  transition: border-color 0.15s ease;
+}
+.editor-card:focus-within {
+  border-color: var(--el-color-primary);
+}
+.editor-card.drop-over {
+  border-color: var(--el-color-primary);
+  box-shadow: inset 0 0 0 1px var(--el-color-primary);
+}
+.editor-textarea {
+  flex: 1;
+  display: flex;
+  min-block-size: 0;
+}
+.editor-textarea :deep(.el-textarea__inner) {
+  height: 100% !important;
+  border: none !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
 }
 .pad-h {
   padding-block: 2px;
@@ -1478,9 +1661,11 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 .nav-count {
-  font-size: 12px;
-  color: var(--el-color-primary);
-  min-inline-size: 64px;
+  font-size: 11px;
+  color: var(--el-text-color-regular);
+  padding-inline: 5px;
+  text-align: center;
+  min-inline-size: 42px;
 }
 
 /* ===== BC 主体对比区（最左侧缩略条 + 满高对称双栏） ===== */
@@ -1540,8 +1725,8 @@ onBeforeUnmount(() => {
   scrollbar-color: var(--bc-sb-thumb) var(--bc-sb-track);
   background: var(--el-bg-color-page);
   font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 22px;
+  font-size: 12.5px;
+  line-height: 24px;
   color: var(--el-text-color-regular);
 }
 @supports not (scrollbar-color: auto) {
@@ -1575,31 +1760,32 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: var(--bc-no-w) minmax(0, 1fr) var(--bc-gap-w) var(--bc-no-w) minmax(0, 1fr);
   align-items: center;
-  block-size: 22px;
+  block-size: 24px;
   box-sizing: border-box;
 }
 .active-row {
-  box-shadow: inset 0 0 0 1px var(--el-color-primary-light-5);
+  box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.45);
 }
 .c-no {
   color: var(--el-text-color-placeholder);
   text-align: end;
-  padding-inline: 6px;
+  padding-inline: 7px;
   user-select: none;
-  background: var(--el-fill-color-extra-light);
-  border-inline-end: 1px solid var(--el-border-color-extra-light);
-  block-size: 22px;
+  font-size: 11px;
+  background: var(--el-fill-color-darker);
+  border-inline-end: 1px solid var(--el-border-color-lighter);
+  block-size: 24px;
   box-sizing: border-box;
 }
 .c-no.c-right {
   border-inline-start: none;
 }
 .c-txt {
-  padding-inline: 6px;
+  padding-inline: 8px;
   white-space: pre;
   overflow: hidden;
   text-overflow: ellipsis;
-  block-size: 22px;
+  block-size: 24px;
   min-inline-size: 0;
 }
 /* BC 缺侧斜线灰底空洞 */
@@ -1626,28 +1812,38 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
 }
 
-/* BC 经典配色：红=重要差异，蓝=次要差异 */
-.op-changed .c-l,
-.op-changed .c-r {
-  background: rgba(229, 83, 75, 0.13);
+/* 现代 IDE 语义配色：左删/改=柔红，右增/改=柔绿，次要差异=柔蓝 */
+.op-changed .c-l {
+  background: rgba(248, 81, 73, 0.13);
+  box-shadow: inset 2px 0 0 rgba(248, 81, 73, 0.72);
 }
-.op-changed .seg-ch {
-  background: rgba(229, 83, 75, 0.36);
-  border-radius: 2px;
+.op-changed .c-r {
+  background: rgba(63, 185, 80, 0.13);
+  box-shadow: inset 2px 0 0 rgba(63, 185, 80, 0.72);
+}
+.op-changed .c-l .seg-ch {
+  background: rgba(248, 81, 73, 0.34);
+  border-radius: 3px;
+}
+.op-changed .c-r .seg-ch {
+  background: rgba(63, 185, 80, 0.32);
+  border-radius: 3px;
 }
 .op-only-left .c-l {
-  background: rgba(229, 83, 75, 0.16);
+  background: rgba(248, 81, 73, 0.15);
+  box-shadow: inset 2px 0 0 rgba(248, 81, 73, 0.8);
 }
 .op-only-right .c-r {
-  background: rgba(229, 83, 75, 0.16);
+  background: rgba(63, 185, 80, 0.15);
+  box-shadow: inset 2px 0 0 rgba(63, 185, 80, 0.8);
 }
 .op-minor .c-l,
 .op-minor .c-r {
-  background: rgba(88, 166, 255, 0.11);
+  background: rgba(56, 189, 248, 0.1);
 }
 .op-minor .seg-un {
-  background: rgba(88, 166, 255, 0.3);
-  border-radius: 2px;
+  background: rgba(56, 189, 248, 0.28);
+  border-radius: 3px;
 }
 .op-minor.as-same .c-l,
 .op-minor.as-same .c-r,
@@ -1655,37 +1851,38 @@ onBeforeUnmount(() => {
   background: transparent;
 }
 
-/* BC 中缝：左右对称双边框 + 常驻黄橙色箭头 */
+/* 中缝：简洁对称边框 + 柔和复制箭头 */
 .c-gap {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 2px;
-  block-size: 22px;
-  background: var(--el-fill-color-lighter);
+  block-size: 24px;
+  background: var(--el-fill-color-darker);
   border-inline: 1px solid var(--el-border-color-lighter);
   box-sizing: border-box;
 }
 .cp {
-  inline-size: 15px;
-  block-size: 15px;
-  line-height: 14px;
+  inline-size: 16px;
+  block-size: 16px;
+  line-height: 15px;
   text-align: center;
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 11px;
   font-weight: 700;
   cursor: pointer;
   user-select: none;
-  color: #e6a23c;
-  background: rgba(230, 162, 60, 0.14);
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 .cp:hover {
-  background: #e6a23c;
-  color: #111;
+  background: #f59e0b;
+  color: #111827;
 }
 
 .head-row {
-  background: var(--el-fill-color-lighter);
+  background: var(--el-fill-color-darker);
   border-block: 1px solid var(--el-border-color-lighter);
   font-family: var(--el-font-family, sans-serif);
   font-size: 11px;
@@ -1857,9 +2054,9 @@ onBeforeUnmount(() => {
 /* 内联视图 */
 .irow {
   display: grid;
-  grid-template-columns: 46px 18px minmax(0, 1fr);
+  grid-template-columns: 48px 20px minmax(0, 1fr);
   align-items: center;
-  height: 22px;
+  height: 24px;
 }
 .i-pm {
   text-align: center;

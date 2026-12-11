@@ -254,12 +254,9 @@ function cmdPreviewLine(cmd: QuickCmd): string {
   return cmd.steps.map(stepPreview).join(' → ')
 }
 
-function cmdKindBadge(cmd: QuickCmd): { text: string; tone: 'hex' | 'multi' | 'plugin' } | null {
+function cmdKindBadge(cmd: QuickCmd): { text: string; tone: 'hex' | 'plugin' } | null {
   if (cmd.steps.some((s) => s.type === 'plugin-action')) {
     return { text: 'EXT', tone: 'plugin' }
-  }
-  if (cmd.steps.length > 1) {
-    return { text: t('quickCmdUi.stepsCount', { count: cmd.steps.length }), tone: 'multi' }
   }
   const first = cmd.steps[0]
   if (first?.type === 'cmd' && first.mode === 'hex') {

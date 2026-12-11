@@ -299,8 +299,8 @@ function onPanelDragOver(e: DragEvent): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 4px 8px 0;
+  gap: 10px;
+  padding: 6px 12px 0;
   background: var(--el-fill-color-darker);
   border-bottom: 1px solid var(--el-border-color-lighter);
   flex-shrink: 0;
@@ -308,35 +308,42 @@ function onPanelDragOver(e: DragEvent): void {
 .bc-tabs {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   overflow-x: auto;
   min-width: 0;
 }
 .bc-tab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 10px;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
   font-size: 12px;
+  font-weight: 500;
   color: var(--el-text-color-secondary);
   background: transparent;
   border: 1px solid transparent;
   border-bottom: none;
-  border-radius: 5px 5px 0 0;
+  border-radius: 7px 7px 0 0;
   cursor: pointer;
   user-select: none;
   max-width: 220px;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 .bc-tab:hover {
   color: var(--el-text-color-primary);
-  background: var(--el-fill-color-light);
+  background: rgba(255, 255, 255, 0.04);
 }
 .bc-tab.active {
   color: var(--el-text-color-primary);
   background: var(--el-bg-color-page);
   border-color: var(--el-border-color-lighter);
-  font-weight: 500;
+  box-shadow: inset 0 2px 0 var(--el-color-primary);
+  margin-bottom: -1px;
+  padding-bottom: 1px;
+}
+.mode-switch {
+  margin-bottom: 6px;
 }
 .tab-ico {
   font-size: 13px;

@@ -282,9 +282,12 @@ mod win_impl {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-        GetDC, GetPixel, InvalidateRect, ReleaseDC, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE,
-        DT_VCENTER, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC,
+        GetPixel, InvalidateRect, LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkMode,
+        SetStretchBltMode, SetTextColor, StretchBlt, COLORONCOLOR, DT_LEFT, DT_SINGLELINE,
+        DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+        PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -298,15 +301,15 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, MoveWindow,
-        PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, SetCursor, SetForegroundWindow,
         SetLayeredWindowAttributes, SetTimer, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, HHOOK, IDC_CROSS, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-        SW_SHOWNA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP, WS_VISIBLE,
+        UnhookWindowsHookEx, HCURSOR, HHOOK, IDC_CROSS, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
+        MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ERASEBKGND,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
 
@@ -369,10 +372,11 @@ mod win_impl {
         }
     }
 
-    // ---------- 原生 Win32 交互式全屏十字准星取色器 ----------
+    // ---------- 原生 Win32 交互式全屏十字准星 + 15×15 实时放大镜取色器 ----------
     struct PickerState {
         overlay: HWND,
         hud: HWND,
+        cross_cursor: HCURSOR,
         cur_x: i32,
         cur_y: i32,
         cur_color: RgbColor,
@@ -387,9 +391,26 @@ mod win_impl {
         static PICKER_STATE: RefCell<Option<PickerState>> = const { RefCell::new(None) };
     }
 
-    const HUD_W: i32 = 248;
-    const HUD_H: i32 = 66;
+    const MAG_GRID: i32 = 15;
+    const MAG_HALF: i32 = MAG_GRID / 2;
+    const MAG_CELL: i32 = 12;
+    const MAG_SIZE: i32 = MAG_GRID * MAG_CELL; // 180px
+    const HUD_PAD: i32 = 8;
+    const HUD_W: i32 = MAG_SIZE + HUD_PAD * 2; // 196px
+    const HUD_H: i32 = HUD_PAD + MAG_SIZE + 8 + 64; // 260px
     const PICK_TIMER_ID: usize = 1;
+
+    fn compute_hud_pos(pt_x: i32, pt_y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
+        let mut hx = pt_x + 24;
+        let mut hy = pt_y + 24;
+        if hx + HUD_W > vx + vw {
+            hx = pt_x - HUD_W - 20;
+        }
+        if hy + HUD_H > vy + vh {
+            hy = pt_y - HUD_H - 20;
+        }
+        (hx.max(vx), hy.max(vy))
+    }
 
     fn update_picker_cursor() {
         let mut pt = POINT::default();
@@ -400,27 +421,18 @@ mod win_impl {
         PICKER_STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 let moved = st.cur_x != pt.x || st.cur_y != pt.y;
-                let changed = st.cur_color != color;
                 st.cur_x = pt.x;
                 st.cur_y = pt.y;
                 st.cur_color = color;
                 if moved {
-                    let mut hx = pt.x + 22;
-                    let mut hy = pt.y + 22;
-                    if hx + HUD_W > st.vx + st.vw {
-                        hx = pt.x - HUD_W - 18;
-                    }
-                    if hy + HUD_H > st.vy + st.vh {
-                        hy = pt.y - HUD_H - 18;
-                    }
+                    let (hx, hy) = compute_hud_pos(pt.x, pt.y, st.vx, st.vy, st.vw, st.vh);
                     unsafe {
                         let _ = MoveWindow(st.hud, hx, hy, HUD_W, HUD_H, true);
                     }
                 }
-                if moved || changed {
-                    unsafe {
-                        let _ = InvalidateRect(Some(st.hud), None, false);
-                    }
+                // 持续刷新放大镜，确保屏幕动态画面也能实时放大预览
+                unsafe {
+                    let _ = InvalidateRect(Some(st.hud), None, false);
                 }
             }
         });
@@ -433,7 +445,31 @@ mod win_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_MOUSEMOVE | WM_TIMER => {
+            WM_SETCURSOR => {
+                PICKER_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow().as_ref() {
+                        SetCursor(Some(st.cross_cursor));
+                    }
+                });
+                LRESULT(1)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &mut ps);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                PICKER_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow().as_ref() {
+                        SetCursor(Some(st.cross_cursor));
+                    }
+                });
+                update_picker_cursor();
+                LRESULT(0)
+            }
+            WM_TIMER => {
                 update_picker_cursor();
                 LRESULT(0)
             }
@@ -481,6 +517,17 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        if msg == WM_SETCURSOR {
+            PICKER_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    SetCursor(Some(st.cross_cursor));
+                }
+            });
+            return LRESULT(1);
+        }
         if msg == WM_PAINT {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -491,8 +538,13 @@ mod win_impl {
                     .unwrap_or((0, 0, RgbColor { r: 0, g: 0, b: 0 }))
             });
 
-            // 深色面板底 + 边框
-            let bg = CreateSolidBrush(COLORREF(0x0024_1C18));
+            // 双缓冲离屏绘制，杜绝移动闪烁
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let mem_bmp = CreateCompatibleBitmap(hdc, HUD_W, HUD_H);
+            let old_bmp = SelectObject(mem_dc, mem_bmp.into());
+
+            // 1. 深色面板底 + 主题描边
+            let bg = CreateSolidBrush(COLORREF(0x0022_1B16));
             let border = CreateSolidBrush(COLORREF(0x00F6_823B));
             let full = RECT {
                 left: 0,
@@ -500,60 +552,187 @@ mod win_impl {
                 right: HUD_W,
                 bottom: HUD_H,
             };
-            let _ = FillRect(hdc, &full, bg);
-            let _ = FrameRect(hdc, &full, border);
+            let _ = FillRect(mem_dc, &full, bg);
+            let _ = FrameRect(mem_dc, &full, border);
             let _ = DeleteObject(bg.into());
             let _ = DeleteObject(border.into());
 
-            // 色块预览
+            // 2. 抓取光标周围 15×15 原始屏幕像素并 12× 最近邻放大（不模糊）
+            let screen_dc = GetDC(Some(HWND::default()));
+            let snap_dc = CreateCompatibleDC(Some(screen_dc));
+            let snap_bmp = CreateCompatibleBitmap(screen_dc, MAG_GRID, MAG_GRID);
+            let old_snap = SelectObject(snap_dc, snap_bmp.into());
+            let _ = BitBlt(
+                snap_dc,
+                0,
+                0,
+                MAG_GRID,
+                MAG_GRID,
+                Some(screen_dc),
+                cx - MAG_HALF,
+                cy - MAG_HALF,
+                SRCCOPY,
+            );
+            let _ = SetStretchBltMode(mem_dc, COLORONCOLOR);
+            let _ = StretchBlt(
+                mem_dc,
+                HUD_PAD,
+                HUD_PAD,
+                MAG_SIZE,
+                MAG_SIZE,
+                Some(snap_dc),
+                0,
+                0,
+                MAG_GRID,
+                MAG_GRID,
+                SRCCOPY,
+            );
+            SelectObject(snap_dc, old_snap);
+            let _ = DeleteObject(snap_bmp.into());
+            let _ = DeleteDC(snap_dc);
+            let _ = ReleaseDC(Some(HWND::default()), screen_dc);
+
+            // 3. 像素网格线（1px 淡灰）
+            let grid_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0034_2C26));
+            let old_pen = SelectObject(mem_dc, grid_pen.into());
+            for i in 1..MAG_GRID {
+                let x = HUD_PAD + i * MAG_CELL;
+                let y = HUD_PAD + i * MAG_CELL;
+                let _ = MoveToEx(mem_dc, x, HUD_PAD, None);
+                let _ = LineTo(mem_dc, x, HUD_PAD + MAG_SIZE);
+                let _ = MoveToEx(mem_dc, HUD_PAD, y, None);
+                let _ = LineTo(mem_dc, HUD_PAD + MAG_SIZE, y);
+            }
+            SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(grid_pen.into());
+
+            // 放大镜外框
+            let mag_frame = CreateSolidBrush(COLORREF(0x004A_3F36));
+            let mag_rc = RECT {
+                left: HUD_PAD - 1,
+                top: HUD_PAD - 1,
+                right: HUD_PAD + MAG_SIZE + 1,
+                bottom: HUD_PAD + MAG_SIZE + 1,
+            };
+            let _ = FrameRect(mem_dc, &mag_rc, mag_frame);
+            let _ = DeleteObject(mag_frame.into());
+
+            // 4. 中心目标像素双色高亮框（黑外框 + 亮蓝/白内框，深浅背景都清晰可见）
+            let cx0 = HUD_PAD + MAG_HALF * MAG_CELL;
+            let cy0 = HUD_PAD + MAG_HALF * MAG_CELL;
+            let outer_reticle = CreateSolidBrush(COLORREF(0x0000_0000));
+            let inner_reticle = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let outer_rc = RECT {
+                left: cx0 - 1,
+                top: cy0 - 1,
+                right: cx0 + MAG_CELL + 1,
+                bottom: cy0 + MAG_CELL + 1,
+            };
+            let inner_rc = RECT {
+                left: cx0,
+                top: cy0,
+                right: cx0 + MAG_CELL,
+                bottom: cy0 + MAG_CELL,
+            };
+            let _ = FrameRect(mem_dc, &outer_rc, outer_reticle);
+            let _ = FrameRect(mem_dc, &inner_rc, inner_reticle);
+            let _ = DeleteObject(outer_reticle.into());
+            let _ = DeleteObject(inner_reticle.into());
+
+            // 5. 底部信息栏：色块 + HEX / RGB / 坐标
+            let info_top = HUD_PAD + MAG_SIZE + 8;
             let swatch_color =
                 COLORREF(u32::from(color.r) | (u32::from(color.g) << 8) | (u32::from(color.b) << 16));
             let swatch_brush = CreateSolidBrush(swatch_color);
-            let swatch_border = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let swatch_border = CreateSolidBrush(COLORREF(0x00E6_EDF3));
             let swatch_rc = RECT {
-                left: 10,
-                top: 11,
-                right: 54,
-                bottom: 55,
+                left: HUD_PAD,
+                top: info_top + 4,
+                right: HUD_PAD + 34,
+                bottom: info_top + 38,
             };
-            let _ = FillRect(hdc, &swatch_rc, swatch_brush);
-            let _ = FrameRect(hdc, &swatch_rc, swatch_border);
+            let _ = FillRect(mem_dc, &swatch_rc, swatch_brush);
+            let _ = FrameRect(mem_dc, &swatch_rc, swatch_border);
             let _ = DeleteObject(swatch_brush.into());
             let _ = DeleteObject(swatch_border.into());
 
-            // 文本信息
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-            let line1 = format!("{}  ({cx}, {cy})", color.to_hex());
-            let mut line1_w: Vec<u16> = line1.encode_utf16().collect();
-            let mut rc1 = RECT {
-                left: 64,
-                top: 8,
-                right: HUD_W - 8,
-                bottom: 28,
-            };
-            DrawTextW(hdc, &mut line1_w, &mut rc1, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            let font_bold = CreateFontW(
+                -14,
+                0,
+                0,
+                0,
+                700,
+                0,
+                0,
+                0,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
+                0,
+                w!("Consolas"),
+            );
+            let font_sub = CreateFontW(
+                -11,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
+                0,
+                w!("Consolas"),
+            );
+            SetBkMode(mem_dc, TRANSPARENT);
 
-            SetTextColor(hdc, COLORREF(0x00C8_C0B8));
+            let old_font = SelectObject(mem_dc, font_bold.into());
+            SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+            let mut line1_w: Vec<u16> = color.to_hex().encode_utf16().collect();
+            let mut rc1 = RECT {
+                left: HUD_PAD + 42,
+                top: info_top + 2,
+                right: HUD_W - HUD_PAD,
+                bottom: info_top + 20,
+            };
+            DrawTextW(mem_dc, &mut line1_w, &mut rc1, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+            SelectObject(mem_dc, font_sub.into());
+            SetTextColor(mem_dc, COLORREF(0x00C8_C0B8));
             let line2 = format!("RGB({}, {}, {})", color.r, color.g, color.b);
             let mut line2_w: Vec<u16> = line2.encode_utf16().collect();
             let mut rc2 = RECT {
-                left: 64,
-                top: 26,
-                right: HUD_W - 8,
-                bottom: 44,
+                left: HUD_PAD + 42,
+                top: info_top + 21,
+                right: HUD_W - HUD_PAD,
+                bottom: info_top + 37,
             };
-            DrawTextW(hdc, &mut line2_w, &mut rc2, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(mem_dc, &mut line2_w, &mut rc2, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-            SetTextColor(hdc, COLORREF(0x0094_A3B8));
-            let mut line3_w: Vec<u16> = "Left-click pick / Right or Esc cancel".encode_utf16().collect();
+            SetTextColor(mem_dc, COLORREF(0x0094_A3B8));
+            let line3 = format!("({cx}, {cy})  LClick / Esc");
+            let mut line3_w: Vec<u16> = line3.encode_utf16().collect();
             let mut rc3 = RECT {
-                left: 64,
-                top: 44,
-                right: HUD_W - 8,
-                bottom: 62,
+                left: HUD_PAD,
+                top: info_top + 42,
+                right: HUD_W - HUD_PAD,
+                bottom: HUD_H - 4,
             };
-            DrawTextW(hdc, &mut line3_w, &mut rc3, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(mem_dc, &mut line3_w, &mut rc3, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+            SelectObject(mem_dc, old_font);
+            let _ = DeleteObject(font_bold.into());
+            let _ = DeleteObject(font_sub.into());
+
+            // 一次性拷贝到窗口 DC
+            let _ = BitBlt(hdc, 0, 0, HUD_W, HUD_H, Some(mem_dc), 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(mem_bmp.into());
+            let _ = DeleteDC(mem_dc);
 
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
@@ -570,11 +749,12 @@ mod win_impl {
             let hinst: HINSTANCE = hmod.into();
             let overlay_cls = w!("DevKitColorPickOverlay");
             let hud_cls = w!("DevKitColorPickHud");
+            let cross_cursor = LoadCursorW(None, IDC_CROSS).unwrap_or_default();
 
             let wc_overlay = WNDCLASSW {
                 lpfnWndProc: Some(overlay_wnd_proc),
                 hInstance: hinst,
-                hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
+                hCursor: cross_cursor,
                 lpszClassName: overlay_cls,
                 ..Default::default()
             };
@@ -583,6 +763,7 @@ mod win_impl {
             let wc_hud = WNDCLASSW {
                 lpfnWndProc: Some(hud_wnd_proc),
                 hInstance: hinst,
+                hCursor: cross_cursor,
                 lpszClassName: hud_cls,
                 ..Default::default()
             };
@@ -615,14 +796,7 @@ mod win_impl {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let initial_color = sample_pixel_at(pt.x, pt.y).unwrap_or(RgbColor { r: 0, g: 0, b: 0 });
-            let mut hx = pt.x + 22;
-            let mut hy = pt.y + 22;
-            if hx + HUD_W > vx + vw {
-                hx = pt.x - HUD_W - 18;
-            }
-            if hy + HUD_H > vy + vh {
-                hy = pt.y - HUD_H - 18;
-            }
+            let (hx, hy) = compute_hud_pos(pt.x, pt.y, vx, vy, vw, vh);
 
             let hud = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
@@ -647,6 +821,7 @@ mod win_impl {
                 *cell.borrow_mut() = Some(PickerState {
                     overlay,
                     hud,
+                    cross_cursor,
                     cur_x: pt.x,
                     cur_y: pt.y,
                     cur_color: initial_color,
@@ -661,7 +836,9 @@ mod win_impl {
             let _ = ShowWindow(hud, SW_SHOWNA);
             let _ = SetForegroundWindow(overlay);
             let _ = SetCapture(overlay);
-            SetTimer(Some(overlay), PICK_TIMER_ID, 33, None);
+            SetCursor(Some(cross_cursor));
+            let _ = InvalidateRect(Some(hud), None, false);
+            SetTimer(Some(overlay), PICK_TIMER_ID, 25, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {

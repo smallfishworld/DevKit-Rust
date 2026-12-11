@@ -65,6 +65,108 @@ const loopOn = ref(false)
 const loopPeriod = ref(1000)
 let loopTimer: ReturnType<typeof setInterval> | null = null
 
+// ---------- 可拖拽分栏比例（持久化到 localStorage） ----------
+const NET_LAYOUT_KEY = 'devkit.net.layout.v1'
+const DEFAULT_COMPOSER_H = 152
+const DEFAULT_SEND_BTN_W = 112
+const netPanelRef = ref<HTMLElement | null>(null)
+const composerHeight = ref(DEFAULT_COMPOSER_H)
+const sendBtnWidth = ref(DEFAULT_SEND_BTN_W)
+const draggingAxis = ref<'v' | 'h' | null>(null)
+
+function loadLayoutPrefs(): void {
+  try {
+    const raw = localStorage.getItem(NET_LAYOUT_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as { composerHeight?: number; sendBtnWidth?: number }
+    if (typeof parsed.composerHeight === 'number' && Number.isFinite(parsed.composerHeight)) {
+      composerHeight.value = Math.max(108, Math.min(520, Math.round(parsed.composerHeight)))
+    }
+    if (typeof parsed.sendBtnWidth === 'number' && Number.isFinite(parsed.sendBtnWidth)) {
+      sendBtnWidth.value = Math.max(88, Math.min(260, Math.round(parsed.sendBtnWidth)))
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function saveLayoutPrefs(): void {
+  try {
+    localStorage.setItem(
+      NET_LAYOUT_KEY,
+      JSON.stringify({ composerHeight: composerHeight.value, sendBtnWidth: sendBtnWidth.value })
+    )
+  } catch {
+    /* ignore */
+  }
+}
+
+function startVerticalDrag(e: PointerEvent): void {
+  if (e.button !== 0) return
+  e.preventDefault()
+  const startY = e.clientY
+  const startH = composerHeight.value
+  const panelH = netPanelRef.value?.clientHeight ?? 700
+  const maxH = Math.max(180, Math.floor(panelH * 0.7))
+  draggingAxis.value = 'v'
+  document.body.style.cursor = 'row-resize'
+  document.body.style.userSelect = 'none'
+
+  const onMove = (ev: PointerEvent): void => {
+    const dy = startY - ev.clientY
+    composerHeight.value = Math.max(108, Math.min(maxH, Math.round(startH + dy)))
+  }
+  const onUp = (): void => {
+    draggingAxis.value = null
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    saveLayoutPrefs()
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+}
+
+function resetVerticalSplit(): void {
+  composerHeight.value = DEFAULT_COMPOSER_H
+  saveLayoutPrefs()
+}
+
+function startHorizontalDrag(e: PointerEvent): void {
+  if (e.button !== 0) return
+  e.preventDefault()
+  const startX = e.clientX
+  const startW = sendBtnWidth.value
+  draggingAxis.value = 'h'
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+
+  const onMove = (ev: PointerEvent): void => {
+    const dx = startX - ev.clientX
+    sendBtnWidth.value = Math.max(88, Math.min(260, Math.round(startW + dx)))
+  }
+  const onUp = (): void => {
+    draggingAxis.value = null
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    saveLayoutPrefs()
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+}
+
+function resetHorizontalSplit(): void {
+  sendBtnWidth.value = DEFAULT_SEND_BTN_W
+  saveLayoutPrefs()
+}
+
 let unsubs: Array<() => void> = []
 
 /** 标签页随模式与地址命名 */
@@ -94,6 +196,7 @@ function fmtBytes(n: number): string {
 
 // ---------- 初始化 ----------
 onMounted(async () => {
+  loadLayoutPrefs()
   unsubs.push(
     window.api.on('net', props.panelId, 'data', (p) => {
       const d = p as DataEvt
@@ -255,7 +358,7 @@ async function persistConfig(): Promise<void> {
 </script>
 
 <template>
-  <div class="panel net-panel">
+  <div ref="netPanelRef" class="panel net-panel" :class="{ 'is-dragging': draggingAxis !== null }">
     <!-- 顶部连接控制栏 -->
     <section class="net-card net-header">
       <div class="conn-bar">
@@ -422,8 +525,19 @@ async function persistConfig(): Promise<void> {
       </div>
     </section>
 
+    <!-- 可拖拽上下分隔条（调节收发监控区与底部发送区比例，双击重置） -->
+    <div
+      class="net-v-splitter"
+      :class="{ active: draggingAxis === 'v' }"
+      title="拖动调节收发区比例（双击重置）"
+      @pointerdown="startVerticalDrag"
+      @dblclick="resetVerticalSplit"
+    >
+      <span class="splitter-grip" />
+    </div>
+
     <!-- 底部发送区 -->
-    <section class="net-card net-composer">
+    <section class="net-card net-composer" :style="{ height: `${composerHeight}px` }">
       <div class="composer-opts">
         <div class="opts-left">
           <el-radio-group v-model="sendMode" size="small" :disabled="loopOn">
@@ -472,16 +586,25 @@ async function persistConfig(): Promise<void> {
         <el-input
           v-model="sendText"
           type="textarea"
-          :rows="2"
           resize="none"
           class="send-input mono"
           :placeholder="sendMode === 'hex' ? t('net.hexPlaceholder') : t('net.asciiPlaceholder')"
           :disabled="loopOn"
           @keydown.ctrl.enter="send"
         />
+        <div
+          class="net-h-splitter"
+          :class="{ active: draggingAxis === 'h' }"
+          title="拖动调节输入框与发送按钮比例（双击重置）"
+          @pointerdown="startHorizontalDrag"
+          @dblclick="resetHorizontalSplit"
+        >
+          <span class="splitter-grip-v" />
+        </div>
         <el-button
           type="primary"
           class="send-btn"
+          :style="{ width: `${sendBtnWidth}px` }"
           :disabled="!running || loopOn"
           @click="send"
         >
@@ -503,20 +626,22 @@ async function persistConfig(): Promise<void> {
   display: flex;
   flex-direction: column;
   height: 100%;
-  gap: 10px;
-  padding: 12px;
+  gap: 0;
+  padding: 10px 12px;
   overflow: hidden;
   box-sizing: border-box;
+}
+
+.net-header {
+  padding: 10px 14px;
+  margin-bottom: 8px;
+  flex-shrink: 0;
 }
 
 .net-card {
   background: var(--el-bg-color-overlay);
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
-}
-
-.net-header {
-  padding: 10px 14px;
 }
 
 .mono {
@@ -655,7 +780,7 @@ async function persistConfig(): Promise<void> {
 
 .term {
   flex: 1;
-  min-height: 180px;
+  min-height: 80px;
   overflow-y: auto;
   background: var(--el-bg-color-page);
   padding: 8px 12px;
@@ -723,12 +848,67 @@ async function persistConfig(): Promise<void> {
   font-style: italic;
 }
 
+/* 可拖拽分隔条 */
+.net-v-splitter {
+  height: 10px;
+  flex: 0 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  user-select: none;
+  touch-action: none;
+}
+
+.net-v-splitter .splitter-grip {
+  width: 44px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--el-border-color);
+  transition: background-color 0.15s ease, width 0.15s ease;
+}
+
+.net-v-splitter:hover .splitter-grip,
+.net-v-splitter.active .splitter-grip {
+  width: 68px;
+  background: var(--el-color-primary);
+}
+
+.net-h-splitter {
+  width: 10px;
+  flex: 0 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  user-select: none;
+  touch-action: none;
+}
+
+.net-h-splitter .splitter-grip-v {
+  width: 3px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--el-border-color);
+  transition: background-color 0.15s ease, height 0.15s ease;
+}
+
+.net-h-splitter:hover .splitter-grip-v,
+.net-h-splitter.active .splitter-grip-v {
+  height: 42px;
+  background: var(--el-color-primary);
+}
+
 /* 底部发送区 */
 .net-composer {
+  flex: 0 0 auto;
+  min-height: 108px;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .composer-opts {
@@ -760,20 +940,30 @@ async function persistConfig(): Promise<void> {
 }
 
 .composer-body {
+  flex: 1;
+  min-height: 0;
   display: flex;
   align-items: stretch;
-  gap: 10px;
+  gap: 0;
 }
 
 .send-input {
   flex: 1;
-  min-width: 220px;
+  min-width: 160px;
+  height: 100%;
+  display: flex;
+}
+
+.send-input :deep(.el-textarea__inner) {
+  height: 100% !important;
+  min-height: 46px !important;
 }
 
 .send-btn {
+  flex: 0 0 auto;
   height: auto;
-  min-width: 108px;
-  padding: 8px 16px;
+  min-width: 88px;
+  padding: 8px 12px;
 }
 
 .send-btn-inner {
