@@ -495,7 +495,7 @@ mod win_impl {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
-                let _ = EndPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
