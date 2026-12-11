@@ -1184,7 +1184,7 @@ async function deletePreset(): Promise<void> {
 .connection-footer { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; margin-top:10px; }
 .connection-footer .el-button { margin:0; }
 /* 顶部内边距与 .term-opts 的 7px 对齐：两侧第一行（快捷命令标题 / 查找工具栏）落在同一水平线上 */
-.sessions { display:flex; flex-direction:column; flex:none; min-width:150px; max-width:27%; padding:7px 12px 14px; overflow:hidden; background:var(--el-bg-color-overlay); }
+.sessions { display:flex; flex-direction:column; flex:none; min-width:150px; max-width:27%; padding:10px 10px 12px; overflow:hidden; background:var(--el-bg-color-overlay); border-right:1px solid var(--el-border-color-lighter); }
 .sidebar-split { flex:0 0 4px; margin:0 -2px; cursor:col-resize; border-radius:2px; position:relative; z-index:5; }
 .sidebar-split:hover { background:var(--el-color-primary); opacity:.5; }
 /* 分隔条中央的折叠把手：默认近乎隐没，悬停才浮出（同 SshPanel） */

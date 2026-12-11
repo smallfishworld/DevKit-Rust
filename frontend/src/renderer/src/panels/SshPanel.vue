@@ -543,7 +543,7 @@ async function pickKeyFile(): Promise<void> {
 .ssh-panel > .panel-section { padding:9px 14px; border-width:0 0 1px; border-radius:0; background:var(--el-bg-color-overlay); }
 .ssh-panel .body { gap:0; }
 /* 顶部内边距与 .term-opts 的 7px 对齐：快捷命令标题与终端工具栏同一水平线 */
-.ssh-panel .sessions { display:flex; flex-direction:column; padding:7px 12px 14px; overflow:hidden; background:var(--el-bg-color-overlay); }
+.ssh-panel .sessions { display:flex; flex-direction:column; padding:10px 10px 12px; overflow:hidden; background:var(--el-bg-color-overlay); }
 .ssh-panel .term-col { gap:0; }
 .ssh-panel .term-opts { padding:7px 14px; flex-wrap:wrap; background:var(--el-bg-color-overlay); border-bottom:1px solid var(--el-border-color-lighter); }
 .ssh-panel .term-col :deep(.term) { border:0; border-radius:0; box-shadow:none; padding:12px 14px; }

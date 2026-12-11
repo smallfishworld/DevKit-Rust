@@ -75,7 +75,14 @@ export const shellUiMessages = {
       unsupportedStep: '不支持的步骤',
       noStepsHint: '尚无步骤：用上方「命令 / 延时 / 按键」按钮添加，或用录制按钮录下操作序列',
       importFailed: '导入失败',
-      pluginActionUnsupported: '此处无法执行插件动作'
+      pluginActionUnsupported: '此处无法执行插件动作',
+      searchPlaceholder: '筛选命令…',
+      noMatch: '没有匹配的快捷命令',
+      stepsCount: '{count} 步',
+      addCmdCta: '新建命令',
+      recordCta: '录制',
+      addToGroupIconTitle: '在此分组新增命令',
+      runCmdTitle: '点击执行：{preview}'
     },
     sshExtra: {
       confirmDeletePreset: '确认删除所选预设',
@@ -176,7 +183,14 @@ export const shellUiMessages = {
       unsupportedStep: 'Unsupported step',
       noStepsHint: 'No steps yet: use Command / Delay / Key above, or click Record to capture a sequence',
       importFailed: 'Import failed',
-      pluginActionUnsupported: 'Plugin actions cannot run here'
+      pluginActionUnsupported: 'Plugin actions cannot run here',
+      searchPlaceholder: 'Filter commands…',
+      noMatch: 'No matching commands',
+      stepsCount: '{count} steps',
+      addCmdCta: 'New command',
+      recordCta: 'Record',
+      addToGroupIconTitle: 'Add command to group',
+      runCmdTitle: 'Click to run: {preview}'
     },
     sshExtra: {
       confirmDeletePreset: 'Confirm deleting selected preset',

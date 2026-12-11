@@ -7,7 +7,22 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch, watchEffect } from 'vue'
 import { usePanelMessage } from '@renderer/composables/panelOverlays'
 import { usePanelDocument } from '@renderer/composables/usePanelWindow'
-import { ArrowDown, ArrowRight, CopyDocument, Delete, EditPen, Plus, Timer, VideoCamera } from '@element-plus/icons-vue'
+import {
+  ArrowRight,
+  Close,
+  CopyDocument,
+  Delete,
+  Download,
+  EditPen,
+  FolderAdd,
+  MoreFilled,
+  Plus,
+  Search,
+  Timer,
+  Upload,
+  VideoCamera,
+  VideoPlay
+} from '@element-plus/icons-vue'
 import type { QuickCmd, QuickCmdStep, PluginActionReference, PluginMacroAction } from '../../../shared/term-macro'
 import { TERM_KEYS, keyName, stepPreview, resolveDropInsertion, validatePlayback } from '../../../shared/term-macro'
 import { useTermMacros } from '../composables/useTermMacros'
@@ -130,11 +145,21 @@ async function onRename(): Promise<void> {
   ElMessage.success(t('quickCmd.renamed'))
 }
 
-// ---------- 分组展示 ----------
+// ---------- 分组展示与筛选 ----------
+/** 快速筛选关键词 */
+const searchQuery = ref('')
 /** 已收起的分组名集合 */
 const collapsed = ref(new Set<string>())
 /** 带分组的展示结构：分组按声明顺序（支持拖动排序），未分组在后；已声明的空分组也展示 */
 const grouped = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  const matches = (cmd: QuickCmd): boolean => {
+    if (!q) return true
+    if (cmd.name.toLowerCase().includes(q)) return true
+    if ((cmd.group ?? '').toLowerCase().includes(q)) return true
+    return cmd.steps.some((st) => stepPreview(st).toLowerCase().includes(q))
+  }
+
   const grps: { name: string; items: { idx: number; cmd: QuickCmd }[]; empty: boolean }[] = []
   const ungrouped: { idx: number; cmd: QuickCmd }[] = []
   const declared = new Set(groups.value.map((g) => g.trim()).filter(Boolean))
@@ -148,6 +173,7 @@ const grouped = computed(() => {
     grps.push({ name, items: [], empty: true })
   }
   quickCmds.value.forEach((cmd, idx) => {
+    if (!matches(cmd)) return
     const g = (cmd.group ?? '').trim()
     if (!g) {
       ungrouped.push({ idx, cmd })
@@ -159,8 +185,37 @@ const grouped = computed(() => {
       grp.empty = false
     }
   })
-  return { groups: grps, ungrouped }
+  const visibleGroups = q
+    ? grps.filter((g) => g.items.length > 0 || g.name.toLowerCase().includes(q))
+    : grps
+  return { groups: visibleGroups, ungrouped }
 })
+
+const hasAnyFilteredItem = computed(
+  () => grouped.value.ungrouped.length > 0 || grouped.value.groups.some((g) => g.items.length > 0)
+)
+
+function cmdPreviewLine(cmd: QuickCmd): string {
+  return cmd.steps.map(stepPreview).join(' → ')
+}
+
+function cmdKindBadge(cmd: QuickCmd): { text: string; tone: 'hex' | 'multi' | 'plugin' } | null {
+  if (cmd.steps.some((s) => s.type === 'plugin-action')) {
+    return { text: 'EXT', tone: 'plugin' }
+  }
+  if (cmd.steps.length > 1) {
+    return { text: t('quickCmdUi.stepsCount', { count: cmd.steps.length }), tone: 'multi' }
+  }
+  const first = cmd.steps[0]
+  if (first?.type === 'cmd' && first.mode === 'hex') {
+    return { text: 'HEX', tone: 'hex' }
+  }
+  return null
+}
+
+function isGroupExpanded(name: string): boolean {
+  return Boolean(searchQuery.value.trim()) || !collapsed.value.has(name)
+}
 
 /** 全部可选分组（编辑弹窗下拉）：命令上的分组 + 已声明的空分组 */
 const groupNames = computed(() =>
@@ -571,30 +626,94 @@ async function onImport(): Promise<void> {
 
 <template>
   <div class="quick-cmd" :class="{ 'is-dragging': dragging || !!dragGrp }">
+    <!-- 顶部标题栏 -->
     <div class="sessions-head cmd-head">
-      <span>{{ t('quickCmd.title') }}</span>
-      <span class="cmd-head-actions">
+      <div class="cmd-head-title">
+        <span class="cmd-title-text">{{ t('quickCmd.title') }}</span>
+        <span v-if="quickCmds.length > 0" class="cmd-total-pill">{{ quickCmds.length }}</span>
+      </div>
+      <div class="cmd-head-actions">
         <el-tooltip
           :content="t(recording ? 'quickCmd.stopRecording' : 'quickCmd.startRecording')"
           placement="top"
         >
-          <el-button size="small" text :type="recording ? 'danger' : 'default'" @click="onRecord">
-            <el-icon><VideoCamera /></el-icon>
-          </el-button>
+          <button
+            type="button"
+            class="head-icon-btn"
+            :class="{ 'is-recording': recording }"
+            :aria-label="t(recording ? 'quickCmd.stopRecording' : 'quickCmd.startRecording')"
+            @click="onRecord"
+          >
+            <el-icon :size="14"><VideoCamera /></el-icon>
+          </button>
         </el-tooltip>
-        <el-button size="small" text :icon="Plus" :aria-label="t('quickCmd.newAria')" @click="openCmdDlg(-1)" />
-        <el-dropdown trigger="click">
-          <el-button size="small" text :aria-label="t('quickCmd.menuAria')">⋯</el-button>
+        <el-tooltip :content="t('quickCmd.newAria')" placement="top">
+          <button
+            type="button"
+            class="head-icon-btn"
+            :aria-label="t('quickCmd.newAria')"
+            @click="openCmdDlg(-1)"
+          >
+            <el-icon :size="14"><Plus /></el-icon>
+          </button>
+        </el-tooltip>
+        <el-dropdown trigger="click" placement="bottom-end">
+          <button type="button" class="head-icon-btn" :aria-label="t('quickCmd.menuAria')">
+            <el-icon :size="14"><MoreFilled /></el-icon>
+          </button>
           <template #dropdown>
             <el-dropdown-menu>
-              <el-dropdown-item @click="newGroupDlg = true">{{ t('quickCmd.newGroup') }}</el-dropdown-item>
-              <el-dropdown-item @click="onImport">{{ t('quickCmd.import') }}</el-dropdown-item>
-              <el-dropdown-item @click="onExport">{{ t('quickCmd.export') }}</el-dropdown-item>
+              <el-dropdown-item :icon="FolderAdd" @click="newGroupDlg = true">
+                {{ t('quickCmd.newGroup') }}
+              </el-dropdown-item>
+              <el-dropdown-item :icon="Upload" divided @click="onImport">
+                {{ t('quickCmd.import') }}
+              </el-dropdown-item>
+              <el-dropdown-item :icon="Download" @click="onExport">
+                {{ t('quickCmd.export') }}
+              </el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-      </span>
+      </div>
     </div>
+
+    <!-- 快捷筛选栏（有命令时展示） -->
+    <div v-if="quickCmds.length > 0" class="cmd-search">
+      <el-icon class="cmd-search-icon" :size="12"><Search /></el-icon>
+      <input
+        v-model="searchQuery"
+        type="text"
+        class="cmd-search-input"
+        :placeholder="t('quickCmdUi.searchPlaceholder')"
+        @keydown.esc.stop="searchQuery = ''"
+      />
+      <button
+        v-if="searchQuery"
+        type="button"
+        class="cmd-search-clear"
+        @click="searchQuery = ''"
+      >
+        <el-icon :size="11"><Close /></el-icon>
+      </button>
+    </div>
+
+    <!-- 状态提示条（录制中 / 回放中 / 多选） -->
+    <div v-if="recording" class="cmd-status-pill is-recording" @click="onRecord">
+      <i class="pulse-dot" aria-hidden="true" />
+      <span>{{ t('quickCmdUi.recordingHint', { count: recordedCount }) }}</span>
+    </div>
+    <div v-else-if="playing" class="cmd-status-pill is-playing">
+      <i class="pulse-dot" aria-hidden="true" />
+      <span>{{ t('quickCmdUi.playingHint') }}</span>
+    </div>
+    <div v-if="selected.size > 0" class="cmd-status-pill is-selected">
+      <span>{{ t('quickCmdUi.selectedHint', { count: selected.size }) }}</span>
+      <button type="button" class="pill-close" @click="selected = new Set()">
+        <el-icon :size="11"><Close /></el-icon>
+      </button>
+    </div>
+
     <div ref="cmdListRef" class="cmd-list">
       <!-- 分组（可展开/收起；整组作为拖放目标，命令拖到组内任意处即可移入） -->
       <div
@@ -606,38 +725,46 @@ async function onImport(): Promise<void> {
       >
         <div
           class="cmd-group-head"
-          :class="{ 'grp-drop-hover': grpDropOver === g.name }"
+          :class="{ 'grp-drop-hover': grpDropOver === g.name, 'is-open': isGroupExpanded(g.name) }"
           :data-group-head="g.name"
           :title="t('quickCmdUi.dragGroupTitle')"
           @click="onGroupHeadClick(g.name)"
           @pointerdown="onGrpPointerDown(g.name, $event)"
         >
-          <el-icon class="grp-arrow">
-            <ArrowDown v-if="!collapsed.has(g.name)" />
-            <ArrowRight v-else />
+          <el-icon class="grp-arrow" :class="{ 'is-open': isGroupExpanded(g.name) }">
+            <ArrowRight />
           </el-icon>
           <span class="grp-name">{{ g.name }}</span>
-          <el-button
-            class="grp-rename"
-            link
-            size="small"
-            @click.stop="openRenameDlg(g.name)"
-          >
-            <el-icon><EditPen /></el-icon>
-          </el-button>
-          <el-button
-            v-if="g.empty"
-            class="grp-del"
-            link
-            type="danger"
-            size="small"
-            :title="t('quickCmdUi.deleteEmptyGroupTitle')"
-            @click.stop="removeGroup(g.name)"
-          >
-            <el-icon><Delete /></el-icon>
-          </el-button>
+          <span class="grp-count">{{ g.items.length }}</span>
+          <span class="grp-actions">
+            <button
+              type="button"
+              class="mini-icon-btn"
+              :title="t('quickCmdUi.addToGroupIconTitle')"
+              @click.stop="openCmdDlg(-1, undefined, g.name)"
+            >
+              <el-icon :size="12"><Plus /></el-icon>
+            </button>
+            <button
+              type="button"
+              class="mini-icon-btn"
+              :title="t('quickCmdUi.renameGroupTitle')"
+              @click.stop="openRenameDlg(g.name)"
+            >
+              <el-icon :size="12"><EditPen /></el-icon>
+            </button>
+            <button
+              v-if="g.empty"
+              type="button"
+              class="mini-icon-btn is-danger"
+              :title="t('quickCmdUi.deleteEmptyGroupTitle')"
+              @click.stop="removeGroup(g.name)"
+            >
+              <el-icon :size="12"><Delete /></el-icon>
+            </button>
+          </span>
         </div>
-        <template v-if="!collapsed.has(g.name)">
+        <div v-if="isGroupExpanded(g.name)" class="cmd-group-body">
           <div
             v-for="it in g.items"
             :key="it.cmd.name"
@@ -645,31 +772,52 @@ async function onImport(): Promise<void> {
             :class="[
               selected.has(it.cmd.name) ? 'selected' : '',
               dragOver === 'item:' + it.cmd.name ? 'drop-before' : '',
-              dragOver === 'itemafter:' + it.cmd.name ? 'drop-after' : ''
+              dragOver === 'itemafter:' + it.cmd.name ? 'drop-after' : '',
+              !props.enabled ? 'is-muted' : ''
             ]"
             :data-cmd-name="it.cmd.name"
             :data-drag="dragging && selected.has(it.cmd.name) ? '1' : undefined"
-            :title="it.cmd.steps.map(stepPreview).join(' → ')"
+            :title="t('quickCmdUi.runCmdTitle', { preview: cmdPreviewLine(it.cmd) })"
             @click="onItemClick(it.cmd.name, $event)"
             @pointerdown="onItemPointerDown(it.cmd.name, $event)"
           >
-            <span class="cmd-name">{{ it.cmd.name }}</span>
+            <span class="cmd-play-ico" aria-hidden="true">
+              <el-icon :size="12"><VideoPlay /></el-icon>
+            </span>
+            <div class="cmd-body">
+              <div class="cmd-top-line">
+                <span class="cmd-name">{{ it.cmd.name }}</span>
+                <span
+                  v-if="cmdKindBadge(it.cmd)"
+                  class="cmd-badge"
+                  :class="`is-${cmdKindBadge(it.cmd)?.tone}`"
+                >
+                  {{ cmdKindBadge(it.cmd)?.text }}
+                </span>
+              </div>
+              <div class="cmd-preview">{{ cmdPreviewLine(it.cmd) }}</div>
+            </div>
             <span class="cmd-ops">
-              <el-button link size="small" @click.stop="copyCmd(it.cmd.name)">
-                <el-icon><CopyDocument /></el-icon>
-              </el-button>
-              <el-button link size="small" @click.stop="openCmdDlg(it.idx)">
-                <el-icon><EditPen /></el-icon>
-              </el-button>
-              <el-button link type="danger" size="small" @click.stop="removeCmd(it.cmd.name)">
-                <el-icon><Delete /></el-icon>
-              </el-button>
+              <button type="button" class="mini-icon-btn" @click.stop="copyCmd(it.cmd.name)">
+                <el-icon :size="12"><CopyDocument /></el-icon>
+              </button>
+              <button type="button" class="mini-icon-btn" @click.stop="openCmdDlg(it.idx)">
+                <el-icon :size="12"><EditPen /></el-icon>
+              </button>
+              <button type="button" class="mini-icon-btn is-danger" @click.stop="removeCmd(it.cmd.name)">
+                <el-icon :size="12"><Delete /></el-icon>
+              </button>
             </span>
           </div>
-          <div v-if="g.empty" class="cmd-item empty-item" @click="openCmdDlg(-1, undefined, g.name)">
-            <span class="hint">{{ t('quickCmdUi.addToGroup') }}</span>
-          </div>
-        </template>
+          <button
+            v-if="g.empty && !searchQuery.trim()"
+            type="button"
+            class="cmd-empty-inline"
+            @click="openCmdDlg(-1, undefined, g.name)"
+          >
+            {{ t('quickCmdUi.addToGroup') }}
+          </button>
+        </div>
       </div>
 
       <!-- 未分组（拖放目标：把命令拖来这里移出分组） -->
@@ -680,37 +828,66 @@ async function onImport(): Promise<void> {
         :class="[
           selected.has(it.cmd.name) ? 'selected' : '',
           dragOver === 'item:' + it.cmd.name ? 'drop-before' : '',
-          dragOver === 'itemafter:' + it.cmd.name ? 'drop-after' : ''
+          dragOver === 'itemafter:' + it.cmd.name ? 'drop-after' : '',
+          !props.enabled ? 'is-muted' : ''
         ]"
         :data-cmd-name="it.cmd.name"
         :data-drag="dragging && selected.has(it.cmd.name) ? '1' : undefined"
-        :title="it.cmd.steps.map(stepPreview).join(' → ')"
+        :title="t('quickCmdUi.runCmdTitle', { preview: cmdPreviewLine(it.cmd) })"
         @click="onItemClick(it.cmd.name, $event)"
         @pointerdown="onItemPointerDown(it.cmd.name, $event)"
       >
-        <span class="cmd-name">{{ it.cmd.name }}</span>
+        <span class="cmd-play-ico" aria-hidden="true">
+          <el-icon :size="12"><VideoPlay /></el-icon>
+        </span>
+        <div class="cmd-body">
+          <div class="cmd-top-line">
+            <span class="cmd-name">{{ it.cmd.name }}</span>
+            <span
+              v-if="cmdKindBadge(it.cmd)"
+              class="cmd-badge"
+              :class="`is-${cmdKindBadge(it.cmd)?.tone}`"
+            >
+              {{ cmdKindBadge(it.cmd)?.text }}
+            </span>
+          </div>
+          <div class="cmd-preview">{{ cmdPreviewLine(it.cmd) }}</div>
+        </div>
         <span class="cmd-ops">
-          <el-button link size="small" @click.stop="copyCmd(it.cmd.name)">
-            <el-icon><CopyDocument /></el-icon>
-          </el-button>
-          <el-button link size="small" @click.stop="openCmdDlg(it.idx)">
-            <el-icon><EditPen /></el-icon>
-          </el-button>
-          <el-button link type="danger" size="small" @click.stop="removeCmd(it.cmd.name)">
-            <el-icon><Delete /></el-icon>
-          </el-button>
+          <button type="button" class="mini-icon-btn" @click.stop="copyCmd(it.cmd.name)">
+            <el-icon :size="12"><CopyDocument /></el-icon>
+          </button>
+          <button type="button" class="mini-icon-btn" @click.stop="openCmdDlg(it.idx)">
+            <el-icon :size="12"><EditPen /></el-icon>
+          </button>
+          <button type="button" class="mini-icon-btn is-danger" @click.stop="removeCmd(it.cmd.name)">
+            <el-icon :size="12"><Delete /></el-icon>
+          </button>
         </span>
       </div>
-      <div v-if="quickCmds.length === 0" class="hint" style="padding: 4px 8px">
-        {{ emptyHint ?? t('quickCmdUi.defaultEmptyHint') }}
+
+      <!-- 空状态卡片 -->
+      <div v-if="quickCmds.length === 0 && grouped.groups.length === 0" class="cmd-empty-card">
+        <div class="cmd-empty-icon">
+          <el-icon :size="20"><VideoPlay /></el-icon>
+        </div>
+        <p class="cmd-empty-desc">{{ emptyHint ?? t('quickCmdUi.defaultEmptyHint') }}</p>
+        <div class="cmd-empty-actions">
+          <button type="button" class="cmd-cta primary" @click="openCmdDlg(-1)">
+            <el-icon :size="12"><Plus /></el-icon>
+            <span>{{ t('quickCmdUi.addCmdCta') }}</span>
+          </button>
+          <button type="button" class="cmd-cta" @click="onRecord">
+            <el-icon :size="12"><VideoCamera /></el-icon>
+            <span>{{ t('quickCmdUi.recordCta') }}</span>
+          </button>
+        </div>
       </div>
-      <div v-if="selected.size > 0" class="hint sel-hint">
-        {{ t('quickCmdUi.selectedHint', { count: selected.size }) }}
+
+      <!-- 搜索无结果 -->
+      <div v-else-if="searchQuery.trim() && !hasAnyFilteredItem" class="cmd-no-match">
+        {{ t('quickCmdUi.noMatch') }}
       </div>
-      <div v-if="recording" class="hint rec-hint">
-        {{ t('quickCmdUi.recordingHint', { count: recordedCount }) }}
-      </div>
-      <div v-if="playing" class="hint rec-hint">{{ t('quickCmdUi.playingHint') }}</div>
     </div>
 
     <!-- 列表下方的空白：平时就是留白，拖命令时才变成「移出分组」落区。
@@ -853,185 +1030,667 @@ async function onImport(): Promise<void> {
 </template>
 
 <style scoped>
-/* 组件填满侧栏：标题固定，列表自己滚动，剩下的高度留给底部落区。
-   这样侧栏再长也不会出现「上面一小块、下面一大片空白」 */
-.quick-cmd { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }
-.quick-cmd.is-dragging { user-select: none; cursor: grabbing; }
+/* 组件填满侧栏：标题固定，列表自己滚动，剩下的高度留给底部落区 */
+.quick-cmd {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 8px;
+}
+
+.quick-cmd.is-dragging {
+  user-select: none;
+  cursor: grabbing;
+}
+
 .drag-ghost {
   position: fixed;
   z-index: 9999;
   pointer-events: none;
-  padding: 4px 10px;
-  border-radius: 6px;
+  padding: 5px 11px;
+  border-radius: 7px;
   font-size: 12px;
   font-weight: 500;
   color: var(--el-color-primary);
-  background: var(--el-bg-color-overlay);
-  border: 1px solid var(--el-color-primary);
-  box-shadow: var(--el-box-shadow-light);
+  background: color-mix(in srgb, var(--el-bg-color-overlay) 92%, var(--el-color-primary) 8%);
+  border: 1px solid color-mix(in srgb, var(--el-color-primary) 65%, transparent);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   white-space: nowrap;
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.cmd-head { display:flex; align-items:center; justify-content:space-between; gap:4px; margin-bottom:6px; font-size:13px; font-weight:600; flex:none; }
-.cmd-head-actions { display:flex; gap:2px; }
-.cmd-head-actions :deep(.el-button) { margin:0; padding-inline:4px; }
+/* ---------- 顶栏 ---------- */
+.cmd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 80%, transparent);
+  flex: none;
+}
+
+.cmd-head-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cmd-title-text {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--el-text-color-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmd-total-pill {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 999px;
+  color: var(--el-text-color-secondary);
+  background: color-mix(in srgb, var(--el-fill-color) 85%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 85%, transparent);
+}
+
+.cmd-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.head-icon-btn {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.head-icon-btn:hover {
+  background: var(--el-fill-color);
+  color: var(--el-text-color-primary);
+  border-color: color-mix(in srgb, var(--el-border-color) 65%, transparent);
+}
+
+.head-icon-btn.is-recording {
+  color: var(--el-color-danger);
+  background: color-mix(in srgb, var(--el-color-danger) 14%, transparent);
+  border-color: color-mix(in srgb, var(--el-color-danger) 40%, transparent);
+}
+
+/* ---------- 筛选输入框 ---------- */
+.cmd-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: 28px;
+  padding: 0 8px;
+  gap: 6px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--el-fill-color-darker) 82%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 90%, transparent);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.cmd-search:focus-within {
+  border-color: color-mix(in srgb, var(--el-color-primary) 65%, transparent);
+  background: var(--el-bg-color-page);
+}
+
+.cmd-search-icon {
+  flex: none;
+  color: var(--el-text-color-placeholder);
+}
+
+.cmd-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--el-text-color-primary);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.cmd-search-input::placeholder {
+  color: var(--el-text-color-placeholder);
+}
+
+.cmd-search-clear {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+}
+
+.cmd-search-clear:hover {
+  background: var(--el-fill-color);
+  color: var(--el-text-color-primary);
+}
+
+/* ---------- 状态胶囊 ---------- */
+.cmd-status-pill {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.cmd-status-pill.is-recording {
+  cursor: pointer;
+  color: var(--el-color-danger);
+  background: color-mix(in srgb, var(--el-color-danger) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-color-danger) 32%, transparent);
+}
+
+.cmd-status-pill.is-playing {
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-color-primary) 32%, transparent);
+}
+
+.cmd-status-pill.is-selected {
+  justify-content: space-between;
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-color-primary) 28%, transparent);
+}
+
+.pill-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.pill-close:hover {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.pulse-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: cmd-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes cmd-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.75);
+  }
+}
 
 .hint {
   font-size: 12px;
   color: var(--el-text-color-secondary);
 }
 
+/* ---------- 命令列表 ---------- */
 .cmd-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  /* 列表吃掉侧栏剩余的全部高度：与下方落区共用 flex:1 时两者会被对半切开，
-     命令少也把列表压成半屏、下半截空着 */
+  gap: 4px;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  padding-right: 2px;
 }
 
-/* 列表下方的落区：平时高度为 0（侧栏全部留给列表）；
-   拖命令时才展开成虚线框接收「移出分组」 */
-.cmd-tail { flex:0 0 auto; display:flex; align-items:center; justify-content:center; height:0; border-radius:7px; font-size:12px; color:var(--el-text-color-secondary); transition:height .12s ease; }
-.cmd-tail.visible { height:44px; margin-top:6px; border:1px dashed var(--el-border-color); }
-.cmd-tail.active { border:1px dashed var(--el-color-primary); background:var(--el-color-primary-light-9); }
-
-.cmd-item {
+/* 列表下方的落区：平时高度为 0；拖命令时展开成虚线框接收「移出分组」 */
+.cmd-tail {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 7px 9px;
+  justify-content: center;
+  height: 0;
   border-radius: 7px;
-  font-size: 13px;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  transition: background 0.15s ease;
-}
-
-.cmd-item:hover {
-  background: var(--el-fill-color);
-}
-
-.cmd-item.selected {
-  background: var(--el-color-primary-light-9) !important;
-  outline: 1px dashed var(--el-color-primary);
-}
-
-.cmd-item[data-drag] {
-  opacity: 0.5;
-}
-
-.cmd-group.drop-hover,
-.cmd-group.drop-hover > .cmd-group-head {
-  background: var(--el-color-primary-light-9);
-  outline: 1px dashed var(--el-color-primary);
-  border-radius: 6px;
-}
-
-.empty-item {
-  cursor: pointer;
+  font-size: 11.5px;
   color: var(--el-text-color-secondary);
-  font-style: italic;
+  transition: height 0.14s ease, background 0.14s ease, border-color 0.14s ease;
 }
 
-.sel-hint {
+.cmd-tail.visible {
+  height: 40px;
+  border: 1px dashed var(--el-border-color);
+  background: color-mix(in srgb, var(--el-fill-color-darker) 50%, transparent);
+}
+
+.cmd-tail.active {
+  border: 1px dashed var(--el-color-primary);
   color: var(--el-color-primary);
-  padding: 4px 8px;
+  background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
 }
 
-.cmd-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.cmd-item.drop-before {
-  box-shadow: inset 0 2px 0 var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
-}
-
-.cmd-item.drop-after {
-  box-shadow: inset 0 -2px 0 var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
-}
-
-.cmd-ops {
-  display: none;
-  flex-shrink: 0;
-}
-
-.cmd-item:hover .cmd-ops {
-  display: inline-flex;
-}
-
-.rec-hint {
-  color: var(--el-color-danger);
-  padding: 4px 8px;
-}
-
+/* ---------- 分组 ---------- */
 .cmd-group {
-  margin-bottom: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  transition: background 0.14s ease;
+}
+
+.cmd-group.drop-hover {
+  background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
+  outline: 1px dashed color-mix(in srgb, var(--el-color-primary) 70%, transparent);
 }
 
 .cmd-group-head {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 6px 8px;
+  padding: 5px 6px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.2px;
-  color: var(--el-color-primary, #5b8ac2);
-  background: var(--el-fill-color-lighter);
-  border: 1px solid var(--el-border-color-lighter);
+  color: var(--el-text-color-secondary);
   cursor: pointer;
   user-select: none;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 
 .cmd-group-head:hover {
-  background: var(--el-fill-color);
+  background: color-mix(in srgb, var(--el-fill-color) 75%, transparent);
+  color: var(--el-text-color-primary);
 }
 
-.grp-rename {
-  visibility: hidden;
-  padding: 0 2px;
-}
-
-.grp-del {
-  visibility: hidden;
-  padding: 0 2px;
-}
-
-.cmd-group-head:hover .grp-rename,
-.grp-rename:hover,
-.cmd-group-head:hover .grp-del,
-.grp-del:hover {
-  visibility: visible;
+.cmd-group-head.is-open {
+  color: var(--el-text-color-primary);
 }
 
 .grp-drop-hover {
   outline: 1px dashed var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
+  background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
 }
 
 .grp-arrow {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+  flex: none;
+  font-size: 11px;
+  color: var(--el-text-color-placeholder);
+  transition: transform 0.16s ease, color 0.14s ease;
+}
+
+.grp-arrow.is-open {
+  transform: rotate(90deg);
+  color: var(--el-color-primary);
 }
 
 .grp-name {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.grp-count {
+  flex: none;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--el-text-color-placeholder);
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--el-fill-color) 70%, transparent);
+}
+
+.grp-actions {
+  display: none;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+}
+
+.cmd-group-head:hover .grp-count {
+  display: none;
+}
+
+.cmd-group-head:hover .grp-actions {
+  display: inline-flex;
+}
+
+.cmd-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-left: 10px;
+  padding-left: 8px;
+  border-left: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 85%, transparent);
+}
+
+/* ---------- 命令卡片 ---------- */
+.cmd-item {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 55%, transparent);
+  background: color-mix(in srgb, var(--el-fill-color-darker) 48%, transparent);
+  cursor: pointer;
+  overflow: hidden;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.08s ease;
+}
+
+.cmd-item:hover {
+  background: color-mix(in srgb, var(--el-fill-color) 80%, transparent);
+  border-color: color-mix(in srgb, var(--el-color-primary) 42%, var(--el-border-color));
+  box-shadow: inset 2px 0 0 var(--el-color-primary);
+}
+
+.cmd-item:active {
+  transform: scale(0.992);
+}
+
+.cmd-item.is-muted .cmd-play-ico {
+  opacity: 0.4;
+}
+
+.cmd-item.selected {
+  background: color-mix(in srgb, var(--el-color-primary) 12%, transparent) !important;
+  border-color: color-mix(in srgb, var(--el-color-primary) 70%, transparent);
+}
+
+.cmd-item[data-drag] {
+  opacity: 0.45;
+}
+
+.cmd-item.drop-before {
+  box-shadow: inset 0 2px 0 var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
+}
+
+.cmd-item.drop-after {
+  box-shadow: inset 0 -2px 0 var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
+}
+
+.cmd-play-ico {
+  flex: none;
+  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  color: var(--el-text-color-placeholder);
+  background: color-mix(in srgb, var(--el-fill-color) 65%, transparent);
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.cmd-item:hover .cmd-play-ico {
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 16%, transparent);
+}
+
+.cmd-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cmd-top-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cmd-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--el-text-color-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmd-badge {
+  flex: none;
+  font-size: 9.5px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  letter-spacing: 0.02em;
+}
+
+.cmd-badge.is-multi {
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 14%, transparent);
+}
+
+.cmd-badge.is-hex {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.cmd-badge.is-plugin {
+  color: #a78bfa;
+  background: rgba(167, 139, 250, 0.15);
+}
+
+.cmd-preview {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  line-height: 1.3;
+  color: var(--el-text-color-secondary);
+  opacity: 0.82;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 悬浮操作胶囊：平滑渐入且不挤动标题布局 */
+.cmd-ops {
+  position: absolute;
+  top: 50%;
+  right: 5px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px 3px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--el-bg-color-overlay) 92%, var(--el-fill-color) 8%);
+  border: 1px solid color-mix(in srgb, var(--el-border-color) 70%, transparent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.13s ease;
+}
+
+.cmd-item:hover .cmd-ops {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mini-icon-btn {
+  width: 21px;
+  height: 21px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.mini-icon-btn:hover {
+  background: var(--el-fill-color);
+  color: var(--el-text-color-primary);
+}
+
+.mini-icon-btn.is-danger:hover {
+  background: color-mix(in srgb, var(--el-color-danger) 14%, transparent);
+  color: var(--el-color-danger);
+}
+
+/* ---------- 空分组 / 空状态 / 无匹配 ---------- */
+.cmd-empty-inline {
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed color-mix(in srgb, var(--el-border-color) 75%, transparent);
+  background: transparent;
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.cmd-empty-inline:hover {
+  border-color: var(--el-color-primary);
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 8%, transparent);
+}
+
+.cmd-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 18px 12px;
+  border-radius: 10px;
+  border: 1px dashed color-mix(in srgb, var(--el-border-color) 80%, transparent);
+  background: color-mix(in srgb, var(--el-fill-color-darker) 45%, transparent);
+}
+
+.cmd-empty-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--el-color-primary) 26%, transparent);
+}
+
+.cmd-empty-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+}
+
+.cmd-empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.cmd-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  border: 1px solid var(--el-border-color);
+  background: var(--el-bg-color-overlay);
+  color: var(--el-text-color-primary);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.cmd-cta:hover {
+  border-color: var(--el-color-primary);
+  color: var(--el-color-primary);
+}
+
+.cmd-cta.primary {
+  background: var(--el-color-primary);
+  border-color: var(--el-color-primary);
+  color: #fff;
+}
+
+.cmd-cta.primary:hover {
+  background: var(--el-color-primary-light-3);
+  border-color: var(--el-color-primary-light-3);
+  color: #fff;
+}
+
+.cmd-no-match {
+  padding: 18px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--el-text-color-placeholder);
+}
+
+/* ---------- 步骤编辑弹窗 ---------- */
 .steps-head {
   display: flex;
   align-items: center;
@@ -1047,9 +1706,10 @@ async function onImport(): Promise<void> {
   gap: 6px;
   max-height: 320px;
   overflow-y: auto;
-  padding: 4px;
+  padding: 6px;
   border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
+  border-radius: 8px;
+  background: var(--el-fill-color-darker);
 }
 
 .step-row {
@@ -1061,6 +1721,7 @@ async function onImport(): Promise<void> {
 .step-idx {
   flex: 0 0 18px;
   font-size: 12px;
+  font-family: var(--font-mono);
   color: var(--el-text-color-secondary);
   text-align: right;
 }

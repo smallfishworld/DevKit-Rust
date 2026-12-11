@@ -105,9 +105,10 @@ watchEffect((onCleanup) => onCleanup(
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  padding: 7px 12px 14px;
+  padding: 10px 10px 12px;
   overflow: hidden;
   background: var(--el-bg-color-overlay);
+  border-right: 1px solid var(--el-border-color-lighter);
 }
 
 .split-cmds-collapsed {
@@ -131,9 +132,13 @@ watchEffect((onCleanup) => onCleanup(
   align-items: center;
   gap: 6px;
   flex: none;
-  margin: 0 2px 7px;
-  font-size: 12px;
+  margin: 0 0 8px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  font-size: 11.5px;
   color: var(--el-text-color-secondary);
+  background: color-mix(in srgb, var(--el-color-primary) 10%, var(--el-fill-color-darker));
+  border: 1px solid color-mix(in srgb, var(--el-color-primary) 26%, transparent);
   white-space: nowrap;
 }
 
@@ -150,6 +155,7 @@ watchEffect((onCleanup) => onCleanup(
   height: 6px;
   border-radius: 50%;
   background: var(--el-color-primary);
+  box-shadow: 0 0 6px var(--el-color-primary);
 }
 
 .split-cmds-note {
