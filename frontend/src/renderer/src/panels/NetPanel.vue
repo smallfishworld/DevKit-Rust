@@ -2,7 +2,14 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { usePanelMessage } from '@renderer/composables/panelOverlays'
-import { Connection, Delete, Promotion } from '@element-plus/icons-vue'
+import {
+  Connection,
+  Delete,
+  Promotion,
+  Refresh,
+  SwitchButton,
+  VideoPause
+} from '@element-plus/icons-vue'
 import SerialDevicePlugins from '@renderer/components/SerialDevicePlugins.vue'
 import type { NetConfig, NetMode, NetParams } from '../../../shared/net'
 import { DEFAULT_NET_PARAMS } from '../../../shared/net'
@@ -78,6 +85,12 @@ watch(
 const modeLabel = computed(
   () => ({ 'tcp-server': t('net.tcpServer'), 'tcp-client': t('net.tcpClient'), udp: t('net.udp') })[activeMode.value]
 )
+
+function fmtBytes(n: number): string {
+  if (n >= 1048576) return `${(n / 1048576).toFixed(2)} MB`
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${n} B`
+}
 
 // ---------- 初始化 ----------
 onMounted(async () => {
@@ -188,6 +201,10 @@ function send(): void {
 
 function startLoop(): void {
   if (loopOn.value) return
+  if (!running.value) {
+    ElMessage.warning(t('net.notStarted'))
+    return
+  }
   if (!sendText.value.trim()) {
     ElMessage.warning(t('net.enterContentFirst'))
     return
@@ -211,6 +228,8 @@ function stopLoop(): void {
 // ---------- 终端 ----------
 function clearTerm(): void {
   lines.value = []
+  rxBytes.value = 0
+  txBytes.value = 0
 }
 
 function fmtTime(t: number): string {
@@ -237,8 +256,8 @@ async function persistConfig(): Promise<void> {
 
 <template>
   <div class="panel net-panel">
-    <!-- 模式与参数 -->
-    <div class="panel-section">
+    <!-- 顶部连接控制栏 -->
+    <section class="net-card net-header">
       <div class="conn-bar">
         <el-radio-group v-model="params.mode" :disabled="running" size="small" @change="persistConfig">
           <el-radio-button value="tcp-server">{{ t('net.tcpServer') }}</el-radio-button>
@@ -246,79 +265,121 @@ async function persistConfig(): Promise<void> {
           <el-radio-button value="udp">{{ t('net.udp') }}</el-radio-button>
         </el-radio-group>
 
-        <template v-if="params.mode === 'tcp-server'">
-          <span class="lbl">{{ t('net.localPort') }}</span>
-          <el-input-number
-            v-model="params.localPort"
-            :min="1"
-            :max="65535"
-            :controls="false"
-            size="small"
-            :disabled="running"
-            style="width: 100px"
-          />
-        </template>
+        <div class="conn-fields">
+          <template v-if="params.mode === 'tcp-server'">
+            <label class="field">
+              <span class="lbl">{{ t('net.localPort') }}</span>
+              <el-input-number
+                v-model="params.localPort"
+                :min="1"
+                :max="65535"
+                :controls="false"
+                size="small"
+                :disabled="running"
+                style="width: 92px"
+                @change="persistConfig"
+              />
+            </label>
+          </template>
 
-        <template v-else-if="params.mode === 'tcp-client'">
-          <span class="lbl">{{ t('net.targetAddress') }}</span>
-          <el-input v-model="params.host" :disabled="running" size="small" style="width: 170px" />
-          <span class="lbl">{{ t('net.port') }}</span>
-          <el-input-number
-            v-model="params.port"
-            :min="1"
-            :max="65535"
-            :controls="false"
-            size="small"
-            :disabled="running"
-            style="width: 100px"
-          />
-        </template>
+          <template v-else-if="params.mode === 'tcp-client'">
+            <label class="field">
+              <span class="lbl">{{ t('net.targetAddress') }}</span>
+              <el-input
+                v-model="params.host"
+                :disabled="running"
+                size="small"
+                style="width: 164px"
+                @change="persistConfig"
+              />
+            </label>
+            <label class="field">
+              <span class="lbl">{{ t('net.port') }}</span>
+              <el-input-number
+                v-model="params.port"
+                :min="1"
+                :max="65535"
+                :controls="false"
+                size="small"
+                :disabled="running"
+                style="width: 88px"
+                @change="persistConfig"
+              />
+            </label>
+          </template>
 
-        <template v-else>
-          <span class="lbl">{{ t('net.localPort') }}</span>
-          <el-input-number
-            v-model="params.localPort"
-            :min="1"
-            :max="65535"
-            :controls="false"
-            size="small"
-            :disabled="running"
-            style="width: 96px"
-          />
-          <span class="lbl">{{ t('net.targetAddress') }}</span>
-          <el-input v-model="params.host" :disabled="running" size="small" style="width: 150px" />
-          <span class="lbl">{{ t('net.port') }}</span>
-          <el-input-number
-            v-model="params.port"
-            :min="1"
-            :max="65535"
-            :controls="false"
-            size="small"
-            :disabled="running"
-            style="width: 90px"
-          />
-        </template>
+          <template v-else>
+            <label class="field">
+              <span class="lbl">{{ t('net.localPort') }}</span>
+              <el-input-number
+                v-model="params.localPort"
+                :min="1"
+                :max="65535"
+                :controls="false"
+                size="small"
+                :disabled="running"
+                style="width: 84px"
+                @change="persistConfig"
+              />
+            </label>
+            <label class="field">
+              <span class="lbl">{{ t('net.targetAddress') }}</span>
+              <el-input
+                v-model="params.host"
+                :disabled="running"
+                size="small"
+                style="width: 148px"
+                @change="persistConfig"
+              />
+            </label>
+            <label class="field">
+              <span class="lbl">{{ t('net.port') }}</span>
+              <el-input-number
+                v-model="params.port"
+                :min="1"
+                :max="65535"
+                :controls="false"
+                size="small"
+                :disabled="running"
+                style="width: 84px"
+                @change="persistConfig"
+              />
+            </label>
+          </template>
 
-        <el-button
-          v-if="!running"
-          type="primary"
-          size="small"
-          :icon="Connection"
-          @click="start"
-        >
-          {{ params.mode === 'tcp-client' ? t('net.connect') : t('net.start') }}
-        </el-button>
-        <el-button v-else type="danger" size="small" @click="stop">{{ t('net.stop') }}</el-button>
-        <el-tag size="small" :type="running ? 'success' : 'info'">
-          {{ running ? t('net.runningStatus', { mode: modeLabel }) : t('net.stopped') }}
-        </el-tag>
-        <span class="counters">
-          RX <b>{{ rxBytes }}</b> TX <b>{{ txBytes }}</b>
-        </span>
+          <el-button
+            v-if="!running"
+            type="primary"
+            size="small"
+            :icon="Connection"
+            @click="start"
+          >
+            {{ params.mode === 'tcp-client' ? t('net.connect') : t('net.start') }}
+          </el-button>
+          <el-button v-else type="danger" size="small" :icon="SwitchButton" @click="stop">
+            {{ t('net.stop') }}
+          </el-button>
+        </div>
+
+        <div class="conn-meta">
+          <span class="status-pill" :class="{ active: running }">
+            <i class="status-dot" />
+            {{ running ? t('net.runningStatus', { mode: modeLabel }) : t('net.stopped') }}
+          </span>
+          <span class="counter-pill">
+            <span class="c-tag rx">RX</span>
+            <b>{{ fmtBytes(rxBytes) }}</b>
+          </span>
+          <span class="counter-pill">
+            <span class="c-tag tx">TX</span>
+            <b>{{ fmtBytes(txBytes) }}</b>
+          </span>
+        </div>
       </div>
 
       <!-- TCP Server 客户端列表 -->
       <div v-if="params.mode === 'tcp-server' && clients.length" class="client-row">
+        <span class="lbl">{{ t('net.broadcastAll') }} / {{ clients.length }}</span>
         <el-radio-group v-model="targetId" size="small">
           <el-radio-button value="">{{ t('net.broadcastAll') }}</el-radio-button>
           <el-radio-button v-for="c in clients" :key="c.id" :value="c.id">
@@ -326,64 +387,114 @@ async function persistConfig(): Promise<void> {
           </el-radio-button>
         </el-radio-group>
       </div>
-    </div>
+    </section>
 
-    <!-- 终端 -->
-    <div class="term-opts">
-      <el-radio-group v-model="displayHex" size="small">
-        <el-radio-button :value="false">ASCII</el-radio-button>
-        <el-radio-button :value="true">HEX</el-radio-button>
-      </el-radio-group>
-      <el-checkbox v-model="showTimestamp" size="small">{{ t('net.timestamp') }}</el-checkbox>
-      <el-checkbox v-model="paused" size="small">{{ t('net.pauseScroll') }}</el-checkbox>
-      <el-button size="small" text @click="clearTerm">{{ t('net.clear') }}</el-button>
-      <SerialDevicePlugins :panel-id="props.panelId" :connected="running" transport="net" />
-    </div>
-    <div ref="termBox" class="term mono">
-      <div v-for="(l, i) in lines" :key="i" class="term-line" :class="`is-${l.dir}`">
-        <span v-if="showTimestamp" class="term-time">{{ fmtTime(l.time) }}</span>
-        <span v-if="l.dir === 'tx'" class="term-arrow">→ </span>
-        <span v-else-if="l.dir === 'info'" class="term-dot">• </span>
-        <span v-if="l.peer && l.dir !== 'info'" class="term-peer">[{{ l.peer }}] </span>
-        <span class="term-text">{{ lineBody(l) }}</span>
+    <!-- 中部收发监控控制台 -->
+    <section class="net-card net-console">
+      <div class="console-bar">
+        <div class="console-bar-left">
+          <el-radio-group v-model="displayHex" size="small" @change="persistConfig">
+            <el-radio-button :value="false">ASCII</el-radio-button>
+            <el-radio-button :value="true">HEX</el-radio-button>
+          </el-radio-group>
+          <el-checkbox v-model="showTimestamp" size="small" @change="persistConfig">
+            {{ t('net.timestamp') }}
+          </el-checkbox>
+          <el-checkbox v-model="paused" size="small">{{ t('net.pauseScroll') }}</el-checkbox>
+          <SerialDevicePlugins :panel-id="props.panelId" :connected="running" transport="net" />
+        </div>
+        <div class="console-bar-right">
+          <el-button size="small" plain :icon="Delete" @click="clearTerm">
+            {{ t('net.clear') }}
+          </el-button>
+        </div>
       </div>
-    </div>
 
-    <!-- 发送区 -->
-    <div class="send-bar">
-      <el-select v-model="sendMode" size="small" style="width: 82px" :disabled="loopOn">
-        <el-option value="ascii" label="ASCII" />
-        <el-option value="hex" label="HEX" />
-      </el-select>
-      <el-select v-model="sendNewline" size="small" style="width: 92px" :disabled="loopOn">
-        <el-option value="none" :label="t('net.noNewline')" />
-        <el-option value="crlf" label="\r\n" />
-        <el-option value="lf" label="\n" />
-        <el-option value="cr" label="\r" />
-      </el-select>
-      <el-input
-        v-model="sendText"
-        size="small"
-        class="send-input mono"
-        :placeholder="sendMode === 'hex' ? t('net.hexPlaceholder') : t('net.asciiPlaceholder')"
-        :disabled="loopOn"
-        @keydown.ctrl.enter="send"
-      />
-      <el-button
-        type="primary"
-        size="small"
-        :icon="Promotion"
-        :disabled="!running || loopOn"
-        @click="send"
-      >
-        {{ t('net.send') }}
-      </el-button>
-      <template v-if="!loopOn">
-        <el-input-number v-model="loopPeriod" :min="20" :step="100" size="small" style="width: 100px" />
-        <el-button size="small" :icon="Delete" @click="startLoop">{{ t('net.loop') }}</el-button>
-      </template>
-      <el-button v-else type="danger" size="small" @click="stopLoop">{{ t('net.stopLoop') }}</el-button>
-    </div>
+      <div ref="termBox" class="term mono">
+        <div v-for="(l, i) in lines" :key="i" class="term-line" :class="`is-${l.dir}`">
+          <span v-if="showTimestamp" class="term-time">{{ fmtTime(l.time) }}</span>
+          <span class="dir-badge" :class="`is-${l.dir}`">
+            {{ l.dir === 'rx' ? 'RX' : l.dir === 'tx' ? 'TX' : 'SYS' }}
+          </span>
+          <span v-if="l.peer && l.dir !== 'info'" class="term-peer">[{{ l.peer }}]</span>
+          <span class="term-text">{{ l.dir === 'info' ? l.peer : lineBody(l) }}</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 底部发送区 -->
+    <section class="net-card net-composer">
+      <div class="composer-opts">
+        <div class="opts-left">
+          <el-radio-group v-model="sendMode" size="small" :disabled="loopOn">
+            <el-radio-button value="ascii">ASCII</el-radio-button>
+            <el-radio-button value="hex">HEX</el-radio-button>
+          </el-radio-group>
+
+          <el-radio-group v-model="sendNewline" size="small" :disabled="loopOn">
+            <el-radio-button value="none">{{ t('net.noNewline') }}</el-radio-button>
+            <el-radio-button value="crlf">\r\n</el-radio-button>
+            <el-radio-button value="lf">\n</el-radio-button>
+            <el-radio-button value="cr">\r</el-radio-button>
+          </el-radio-group>
+        </div>
+
+        <div class="opts-right">
+          <div class="loop-group">
+            <el-input-number
+              v-model="loopPeriod"
+              :min="20"
+              :step="100"
+              :controls="false"
+              :disabled="loopOn"
+              size="small"
+              style="width: 78px"
+            />
+            <span class="unit-lbl">ms</span>
+            <el-button
+              v-if="!loopOn"
+              size="small"
+              plain
+              :icon="Refresh"
+              :disabled="!running"
+              @click="startLoop"
+            >
+              {{ t('net.loop') }}
+            </el-button>
+            <el-button v-else type="danger" size="small" :icon="VideoPause" @click="stopLoop">
+              {{ t('net.stopLoop') }}
+            </el-button>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-body">
+        <el-input
+          v-model="sendText"
+          type="textarea"
+          :rows="2"
+          resize="none"
+          class="send-input mono"
+          :placeholder="sendMode === 'hex' ? t('net.hexPlaceholder') : t('net.asciiPlaceholder')"
+          :disabled="loopOn"
+          @keydown.ctrl.enter="send"
+        />
+        <el-button
+          type="primary"
+          class="send-btn"
+          :disabled="!running || loopOn"
+          @click="send"
+        >
+          <span class="send-btn-inner">
+            <span class="send-btn-title">
+              <el-icon><Promotion /></el-icon>
+              <span>{{ t('net.send') }}</span>
+            </span>
+            <small class="send-kbd">Ctrl+Enter</small>
+          </span>
+        </el-button>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -392,8 +503,20 @@ async function persistConfig(): Promise<void> {
   display: flex;
   flex-direction: column;
   height: 100%;
-  gap: 8px;
+  gap: 10px;
+  padding: 12px;
   overflow: hidden;
+  box-sizing: border-box;
+}
+
+.net-card {
+  background: var(--el-bg-color-overlay);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+}
+
+.net-header {
+  padding: 10px 14px;
 }
 
 .mono {
@@ -403,56 +526,196 @@ async function persistConfig(): Promise<void> {
 .lbl {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+  white-space: nowrap;
 }
 
 .conn-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
-.client-row {
-  margin-top: 8px;
+.conn-fields {
   display: flex;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
+}
+
+.field {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
 }
 
-.counters {
+.conn-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-dark);
+  border: 1px solid var(--el-border-color-lighter);
 }
 
-.counters b {
+.status-pill.active {
   color: var(--el-color-success);
-  font-family: var(--font-mono);
+  border-color: color-mix(in srgb, var(--el-color-success) 35%, transparent);
+  background: color-mix(in srgb, var(--el-color-success) 10%, transparent);
 }
 
-.term-opts {
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--el-text-color-placeholder);
+}
+
+.status-pill.active .status-dot {
+  background: var(--el-color-success);
+  box-shadow: 0 0 6px var(--el-color-success);
+}
+
+.counter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  background: var(--el-fill-color-darker);
+  border: 1px solid var(--el-border-color-lighter);
+  color: var(--el-text-color-regular);
+}
+
+.c-tag {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.c-tag.rx {
+  color: #38bdf8;
+}
+
+.c-tag.tx {
+  color: #fbbf24;
+}
+
+.client-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-border-color-lighter);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 中部控制台 */
+.net-console {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.console-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  background: var(--el-fill-color-darker);
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  flex-wrap: wrap;
+}
+
+.console-bar-left,
+.console-bar-right {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-wrap: wrap;
 }
 
 .term {
   flex: 1;
-  min-height: 240px;
+  min-height: 180px;
   overflow-y: auto;
   background: var(--el-bg-color-page);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
   padding: 8px 12px;
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 12.5px;
+  line-height: 1.6;
   color: var(--el-text-color-regular);
   white-space: pre-wrap;
   word-break: break-all;
 }
 
+.term-line {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.term-line:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.term-time {
+  color: var(--el-text-color-placeholder);
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+
+.dir-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 3px;
+  line-height: 1.5;
+  flex: 0 0 auto;
+}
+
+.dir-badge.is-rx {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.dir-badge.is-tx {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.14);
+}
+
+.dir-badge.is-info {
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-dark);
+}
+
+.term-peer {
+  color: var(--el-color-primary);
+  font-size: 11.5px;
+  flex: 0 0 auto;
+}
+
 .term-line.is-tx .term-text {
-  color: var(--el-color-warning);
+  color: #fcd34d;
 }
 
 .term-line.is-info .term-text {
@@ -460,34 +723,78 @@ async function persistConfig(): Promise<void> {
   font-style: italic;
 }
 
-.term-time {
-  color: var(--el-text-color-placeholder);
-  margin-right: 8px;
-  font-size: 12px;
+/* 底部发送区 */
+.net-composer {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.term-arrow {
-  color: var(--el-color-warning);
-}
-
-.term-dot {
-  color: var(--el-text-color-placeholder);
-}
-
-.term-peer {
-  color: var(--el-color-primary);
-  font-size: 12px;
-}
-
-.send-bar {
+.composer-opts {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 10px;
   flex-wrap: wrap;
+}
+
+.opts-left,
+.opts-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.loop-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.unit-lbl {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  font-family: var(--font-mono);
+}
+
+.composer-body {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
 }
 
 .send-input {
   flex: 1;
   min-width: 220px;
+}
+
+.send-btn {
+  height: auto;
+  min-width: 108px;
+  padding: 8px 16px;
+}
+
+.send-btn-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  line-height: 1.15;
+}
+
+.send-btn-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+}
+
+.send-kbd {
+  font-size: 10px;
+  opacity: 0.78;
+  font-weight: 400;
 }
 </style>

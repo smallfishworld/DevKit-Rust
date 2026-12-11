@@ -75,10 +75,29 @@ pub enum MacroStep {
     KeyUp {
         vk: u16,
     },
+    MouseMove {
+        x: i32,
+        y: i32,
+    },
+    MouseDown {
+        x: i32,
+        y: i32,
+        button: String,
+    },
+    MouseUp {
+        x: i32,
+        y: i32,
+        button: String,
+    },
     MouseClick {
         x: i32,
         y: i32,
         button: String,
+    },
+    MouseWheel {
+        x: i32,
+        y: i32,
+        delta: i32,
     },
     Text {
         text: String,
@@ -88,6 +107,7 @@ pub enum MacroStep {
         y: i32,
         target: RgbColor,
         tolerance: u8,
+        mode: String,
         timeout_ms: u64,
     },
 }
@@ -95,33 +115,66 @@ pub enum MacroStep {
 pub trait MacroPerformer: Send + Sync {
     fn key_down(&self, vk: u16);
     fn key_up(&self, vk: u16);
+    fn mouse_move(&self, x: i32, y: i32);
+    fn mouse_down(&self, x: i32, y: i32, button: &str);
+    fn mouse_up(&self, x: i32, y: i32, button: &str);
     fn mouse_click(&self, x: i32, y: i32, button: &str);
+    fn mouse_wheel(&self, x: i32, y: i32, delta: i32);
     fn inject_text(&self, text: &str);
     fn sample_pixel(&self, x: i32, y: i32) -> Result<RgbColor>;
 }
 
-/// 跨平台可测桌面宏回放引擎：支持倍速、循环、等待像素颜色及急停防卡键释放
-pub async fn run_macro_steps(
+async fn cancellable_sleep(ms: u64, cancel: &AtomicBool) -> Result<()> {
+    if ms == 0 {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_millis(ms.min(60_000));
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("宏回放已被紧急停止"));
+        }
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(remain.min(Duration::from_millis(20))).await;
+    }
+}
+
+/// 跨平台可测桌面宏回放引擎：支持倍速、有限/无限循环、精确键鼠按下/移动/抬起/滚轮、等待像素出现/消失及急停防卡键释放
+pub async fn run_macro_steps_with_progress<F>(
     steps: &[MacroStep],
     loops: u32,
     speed: f64,
     cancel: Arc<AtomicBool>,
     performer: &dyn MacroPerformer,
-) -> Result<(Vec<u16>, Vec<String>)> {
+    mut on_progress: F,
+) -> Result<(Vec<u16>, Vec<String>)>
+where
+    F: FnMut(u32, u32, usize, usize),
+{
     let factor = speed.clamp(0.1, 10.0);
     let mut tracker = PressedStateTracker::default();
-    let total_loops = loops.max(1);
+    let mut last_mouse = (0i32, 0i32);
+    let infinite = loops == 0;
+    let total_steps = steps.len();
 
     let outcome: Result<()> = async {
-        for _ in 0..total_loops {
-            for step in steps {
+        let mut loop_no: u32 = 0;
+        loop {
+            if !infinite && loop_no >= loops {
+                break;
+            }
+            loop_no = loop_no.saturating_add(1);
+            for (idx, step) in steps.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(anyhow!("宏回放已被紧急停止"));
                 }
+                on_progress(loop_no, loops, idx, total_steps);
                 match step {
                     MacroStep::Delay { ms } => {
                         let scaled = ((*ms as f64) / factor).round() as u64;
-                        tokio::time::sleep(Duration::from_millis(scaled.min(60_000))).await;
+                        cancellable_sleep(scaled, &cancel).await?;
                     }
                     MacroStep::KeyDown { vk } => {
                         tracker.key_down(*vk);
@@ -131,10 +184,29 @@ pub async fn run_macro_steps(
                         tracker.key_up(*vk);
                         performer.key_up(*vk);
                     }
+                    MacroStep::MouseMove { x, y } => {
+                        last_mouse = (*x, *y);
+                        performer.mouse_move(*x, *y);
+                    }
+                    MacroStep::MouseDown { x, y, button } => {
+                        last_mouse = (*x, *y);
+                        tracker.mouse_down(button);
+                        performer.mouse_down(*x, *y, button);
+                    }
+                    MacroStep::MouseUp { x, y, button } => {
+                        last_mouse = (*x, *y);
+                        tracker.mouse_up(button);
+                        performer.mouse_up(*x, *y, button);
+                    }
                     MacroStep::MouseClick { x, y, button } => {
+                        last_mouse = (*x, *y);
                         tracker.mouse_down(button);
                         performer.mouse_click(*x, *y, button);
                         tracker.mouse_up(button);
+                    }
+                    MacroStep::MouseWheel { x, y, delta } => {
+                        last_mouse = (*x, *y);
+                        performer.mouse_wheel(*x, *y, *delta);
                     }
                     MacroStep::Text { text } => {
                         performer.inject_text(text);
@@ -144,22 +216,26 @@ pub async fn run_macro_steps(
                         y,
                         target,
                         tolerance,
+                        mode,
                         timeout_ms,
                     } => {
                         let start = Instant::now();
                         let limit = Duration::from_millis((*timeout_ms).clamp(10, 300_000));
+                        let expect_appear = mode != "disappear";
                         loop {
                             if cancel.load(Ordering::Relaxed) {
                                 return Err(anyhow!("等待颜色期间被紧急停止"));
                             }
                             let cur = performer.sample_pixel(*x, *y)?;
-                            if cur.within_tolerance(*target, *tolerance) {
+                            let matched = cur.within_tolerance(*target, *tolerance);
+                            if (expect_appear && matched) || (!expect_appear && !matched) {
                                 break;
                             }
                             if start.elapsed() >= limit {
                                 return Err(anyhow!(
-                                    "等待坐标 ({x}, {y}) 颜色 {} 超时（{}ms）",
+                                    "等待坐标 ({x}, {y}) 颜色 {} {}超时（{}ms）",
                                     target.to_hex(),
+                                    if expect_appear { "出现" } else { "消失" },
                                     timeout_ms
                                 ));
                             }
@@ -168,42 +244,90 @@ pub async fn run_macro_steps(
                     }
                 }
             }
+            on_progress(loop_no, loops, total_steps, total_steps);
         }
         Ok(())
     }
     .await;
 
-    // 无论正常完成、超时或急停，全部释放仍处于按下态的按键与鼠标，杜绝卡键
+    // 无论正常完成、超时或急停，全部释放仍处于按下态的按键与鼠标，杜绝卡键/卡鼠标
     let (released_keys, released_buttons) = tracker.drain_all();
     for vk in &released_keys {
         performer.key_up(*vk);
+    }
+    for btn in &released_buttons {
+        performer.mouse_up(last_mouse.0, last_mouse.1, btn);
     }
 
     outcome.map(|_| (released_keys, released_buttons))
 }
 
+pub async fn run_macro_steps(
+    steps: &[MacroStep],
+    loops: u32,
+    speed: f64,
+    cancel: Arc<AtomicBool>,
+    performer: &dyn MacroPerformer,
+) -> Result<(Vec<u16>, Vec<String>)> {
+    run_macro_steps_with_progress(steps, loops, speed, cancel, performer, |_, _, _, _| {}).await
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::{MacroPerformer, RgbColor};
-    use anyhow::Result;
+    use anyhow::{anyhow, Result};
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use windows::Win32::Foundation::{HWND, POINT};
-    use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
+        GetDC, GetPixel, InvalidateRect, ReleaseDC, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE,
+        DT_VCENTER, PAINTSTRUCT, TRANSPARENT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+        GetAsyncKeyState, MapVirtualKeyW, ReleaseCapture, SendInput, SetCapture, INPUT, INPUT_0,
+        INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
-        VIRTUAL_KEY,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+        MOUSEINPUT, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, MoveWindow,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetTimer, SetWindowsHookExW, ShowWindow, TranslateMessage,
+        UnhookWindowsHookEx, HHOOK, IDC_CROSS, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+        SW_SHOWNA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP, WS_VISIBLE,
     };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
 
     pub fn input_struct_size() -> usize {
         std::mem::size_of::<INPUT>()
+    }
+
+    fn is_extended_vk(vk: u16) -> bool {
+        matches!(
+            vk,
+            0x13 // VK_PAUSE
+                | 0x21..=0x28 // PgUp/PgDn/End/Home/Left/Up/Right/Down
+                | 0x2C // VK_SNAPSHOT
+                | 0x2D // VK_INSERT
+                | 0x2E // VK_DELETE
+                | 0x5B..=0x5D // LWin/RWin/Apps
+                | 0x6F // VK_DIVIDE
+                | 0x90 // VK_NUMLOCK
+                | 0xA3 // VK_RCONTROL
+                | 0xA5 // VK_RMENU
+        )
     }
 
     fn normalize_virtual_point(x: i32, y: i32) -> (i32, i32) {
@@ -212,8 +336,10 @@ mod win_impl {
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2);
-            let ax = ((i64::from(x - vx) * 65535) / i64::from(vw - 1)).clamp(0, 65535) as i32;
-            let ay = ((i64::from(y - vy) * 65535) / i64::from(vh - 1)).clamp(0, 65535) as i32;
+            let denom_x = i64::from(vw - 1);
+            let denom_y = i64::from(vh - 1);
+            let ax = ((i64::from(x - vx) * 65535 + denom_x / 2) / denom_x).clamp(0, 65535) as i32;
+            let ay = ((i64::from(y - vy) * 65535 + denom_y / 2) / denom_y).clamp(0, 65535) as i32;
             (ax, ay)
         }
     }
@@ -232,22 +358,341 @@ mod win_impl {
         }
     }
 
-    pub fn sample_cursor_pixel() -> Result<(i32, i32, RgbColor)> {
+    pub fn is_vk_down(vk: i32) -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn wait_lbutton_release(max_ms: u64) {
+        let start = std::time::Instant::now();
+        while is_vk_down(0x01) && start.elapsed().as_millis() < u128::from(max_ms) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    // ---------- 原生 Win32 交互式全屏十字准星取色器 ----------
+    struct PickerState {
+        overlay: HWND,
+        hud: HWND,
+        cur_x: i32,
+        cur_y: i32,
+        cur_color: RgbColor,
+        result: Option<(i32, i32, RgbColor)>,
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+    }
+
+    thread_local! {
+        static PICKER_STATE: RefCell<Option<PickerState>> = const { RefCell::new(None) };
+    }
+
+    const HUD_W: i32 = 248;
+    const HUD_H: i32 = 66;
+    const PICK_TIMER_ID: usize = 1;
+
+    fn update_picker_cursor() {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let color = sample_pixel_at(pt.x, pt.y).unwrap_or(RgbColor { r: 0, g: 0, b: 0 });
+        PICKER_STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                let moved = st.cur_x != pt.x || st.cur_y != pt.y;
+                let changed = st.cur_color != color;
+                st.cur_x = pt.x;
+                st.cur_y = pt.y;
+                st.cur_color = color;
+                if moved {
+                    let mut hx = pt.x + 22;
+                    let mut hy = pt.y + 22;
+                    if hx + HUD_W > st.vx + st.vw {
+                        hx = pt.x - HUD_W - 18;
+                    }
+                    if hy + HUD_H > st.vy + st.vh {
+                        hy = pt.y - HUD_H - 18;
+                    }
+                    unsafe {
+                        let _ = MoveWindow(st.hud, hx, hy, HUD_W, HUD_H, true);
+                    }
+                }
+                if moved || changed {
+                    unsafe {
+                        let _ = InvalidateRect(Some(st.hud), None, false);
+                    }
+                }
+            }
+        });
+    }
+
+    unsafe extern "system" fn overlay_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEMOVE | WM_TIMER => {
+                update_picker_cursor();
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                PICKER_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        let _ = ShowWindow(st.hud, SW_HIDE);
+                        let _ = ShowWindow(st.overlay, SW_HIDE);
+                        let exact = sample_pixel_at(pt.x, pt.y).unwrap_or(st.cur_color);
+                        st.result = Some((pt.x, pt.y, exact));
+                    }
+                });
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                PICKER_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.result = None;
+                    }
+                });
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if wparam.0 == 0x1B {
+                    PICKER_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.result = None;
+                        }
+                    });
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    unsafe extern "system" fn hud_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let (cx, cy, color) = PICKER_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|s| (s.cur_x, s.cur_y, s.cur_color))
+                    .unwrap_or((0, 0, RgbColor { r: 0, g: 0, b: 0 }))
+            });
+
+            // 深色面板底 + 边框
+            let bg = CreateSolidBrush(COLORREF(0x0024_1C18));
+            let border = CreateSolidBrush(COLORREF(0x00F6_823B));
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: HUD_W,
+                bottom: HUD_H,
+            };
+            let _ = FillRect(hdc, &full, bg);
+            let _ = FrameRect(hdc, &full, border);
+            let _ = DeleteObject(bg.into());
+            let _ = DeleteObject(border.into());
+
+            // 色块预览
+            let swatch_color =
+                COLORREF(u32::from(color.r) | (u32::from(color.g) << 8) | (u32::from(color.b) << 16));
+            let swatch_brush = CreateSolidBrush(swatch_color);
+            let swatch_border = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let swatch_rc = RECT {
+                left: 10,
+                top: 11,
+                right: 54,
+                bottom: 55,
+            };
+            let _ = FillRect(hdc, &swatch_rc, swatch_brush);
+            let _ = FrameRect(hdc, &swatch_rc, swatch_border);
+            let _ = DeleteObject(swatch_brush.into());
+            let _ = DeleteObject(swatch_border.into());
+
+            // 文本信息
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+            let line1 = format!("{}  ({cx}, {cy})", color.to_hex());
+            let mut line1_w: Vec<u16> = line1.encode_utf16().collect();
+            let mut rc1 = RECT {
+                left: 64,
+                top: 8,
+                right: HUD_W - 8,
+                bottom: 28,
+            };
+            DrawTextW(hdc, &mut line1_w, &mut rc1, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+            SetTextColor(hdc, COLORREF(0x00C8_C0B8));
+            let line2 = format!("RGB({}, {}, {})", color.r, color.g, color.b);
+            let mut line2_w: Vec<u16> = line2.encode_utf16().collect();
+            let mut rc2 = RECT {
+                left: 64,
+                top: 26,
+                right: HUD_W - 8,
+                bottom: 44,
+            };
+            DrawTextW(hdc, &mut line2_w, &mut rc2, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+            SetTextColor(hdc, COLORREF(0x0094_A3B8));
+            let mut line3_w: Vec<u16> = "Left-click pick / Right or Esc cancel".encode_utf16().collect();
+            let mut rc3 = RECT {
+                left: 64,
+                top: 44,
+                right: HUD_W - 8,
+                bottom: 62,
+            };
+            DrawTextW(hdc, &mut line3_w, &mut rc3, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn pick_screen_color_interactive() -> Result<Option<(i32, i32, RgbColor)>> {
+        // 等待用户点击“屏幕取色”按钮的左键松开，避免瞬间误采按钮像素
+        wait_lbutton_release(1500);
+
         unsafe {
+            let hmod = GetModuleHandleW(PCWSTR::null())?;
+            let hinst: HINSTANCE = hmod.into();
+            let overlay_cls = w!("DevKitColorPickOverlay");
+            let hud_cls = w!("DevKitColorPickHud");
+
+            let wc_overlay = WNDCLASSW {
+                lpfnWndProc: Some(overlay_wnd_proc),
+                hInstance: hinst,
+                hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
+                lpszClassName: overlay_cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc_overlay);
+
+            let wc_hud = WNDCLASSW {
+                lpfnWndProc: Some(hud_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: hud_cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc_hud);
+
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+            let overlay = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                overlay_cls,
+                w!("DevKit Color Picker"),
+                WS_POPUP | WS_VISIBLE,
+                vx,
+                vy,
+                vw,
+                vh,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .map_err(|e| anyhow!("创建取色遮罩窗口失败: {e}"))?;
+
+            // Alpha = 1/255：肉眼完全透明且可截获鼠标左/右键，防止误点下层程序
+            let _ = SetLayeredWindowAttributes(overlay, COLORREF(0), 1, LWA_ALPHA);
+
             let mut pt = POINT::default();
-            GetCursorPos(&mut pt)?;
-            let color = sample_pixel_at(pt.x, pt.y)?;
-            Ok((pt.x, pt.y, color))
+            let _ = GetCursorPos(&mut pt);
+            let initial_color = sample_pixel_at(pt.x, pt.y).unwrap_or(RgbColor { r: 0, g: 0, b: 0 });
+            let mut hx = pt.x + 22;
+            let mut hy = pt.y + 22;
+            if hx + HUD_W > vx + vw {
+                hx = pt.x - HUD_W - 18;
+            }
+            if hy + HUD_H > vy + vh {
+                hy = pt.y - HUD_H - 18;
+            }
+
+            let hud = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                hud_cls,
+                w!("DevKit Color HUD"),
+                WS_POPUP | WS_VISIBLE,
+                hx,
+                hy,
+                HUD_W,
+                HUD_H,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .map_err(|e| {
+                let _ = DestroyWindow(overlay);
+                anyhow!("创建取色预览窗失败: {e}")
+            })?;
+
+            PICKER_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(PickerState {
+                    overlay,
+                    hud,
+                    cur_x: pt.x,
+                    cur_y: pt.y,
+                    cur_color: initial_color,
+                    result: None,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                });
+            });
+
+            let _ = ShowWindow(hud, SW_SHOWNA);
+            let _ = SetForegroundWindow(overlay);
+            let _ = SetCapture(overlay);
+            SetTimer(Some(overlay), PICK_TIMER_ID, 33, None);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let _ = KillTimer(Some(overlay), PICK_TIMER_ID);
+            let _ = ReleaseCapture();
+            let _ = DestroyWindow(hud);
+            let _ = DestroyWindow(overlay);
+
+            let picked = PICKER_STATE.with(|cell| cell.borrow_mut().take().and_then(|s| s.result));
+            Ok(picked)
         }
     }
 
     pub fn inject_key_down(vk: u16) -> bool {
         unsafe {
+            let scan = MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16;
+            let mut flags = Default::default();
+            if is_extended_vk(vk) {
+                flags = KEYEVENTF_EXTENDEDKEY;
+            }
             let down = INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: VIRTUAL_KEY(vk),
+                        wScan: scan,
+                        dwFlags: flags,
                         ..Default::default()
                     },
                 },
@@ -258,12 +703,18 @@ mod win_impl {
 
     pub fn inject_key_up(vk: u16) -> bool {
         unsafe {
+            let scan = MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16;
+            let mut flags = KEYEVENTF_KEYUP;
+            if is_extended_vk(vk) {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
             let up = INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: VIRTUAL_KEY(vk),
-                        dwFlags: KEYEVENTF_KEYUP,
+                        wScan: scan,
+                        dwFlags: flags,
                         ..Default::default()
                     },
                 },
@@ -292,6 +743,74 @@ mod win_impl {
         unsafe { SendInput(&[mv], std::mem::size_of::<INPUT>() as i32) == 1 }
     }
 
+    pub fn inject_mouse_down(x: i32, y: i32, button: &str) -> bool {
+        let (ax, ay) = normalize_virtual_point(x, y);
+        let down_flag = match button {
+            "right" => MOUSEEVENTF_RIGHTDOWN,
+            "middle" => MOUSEEVENTF_MIDDLEDOWN,
+            _ => MOUSEEVENTF_LEFTDOWN,
+        };
+        let inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        dwFlags: down_flag,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 2 }
+    }
+
+    pub fn inject_mouse_up(x: i32, y: i32, button: &str) -> bool {
+        let (ax, ay) = normalize_virtual_point(x, y);
+        let up_flag = match button {
+            "right" => MOUSEEVENTF_RIGHTUP,
+            "middle" => MOUSEEVENTF_MIDDLEUP,
+            _ => MOUSEEVENTF_LEFTUP,
+        };
+        let inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        dwFlags: up_flag,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 2 }
+    }
+
     pub fn inject_mouse_click(x: i32, y: i32, button: &str) -> bool {
         let (ax, ay) = normalize_virtual_point(x, y);
         let (down_flag, up_flag) = match button {
@@ -316,6 +835,34 @@ mod win_impl {
             mk(up_flag),
         ];
         unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 3 }
+    }
+
+    pub fn inject_mouse_wheel(x: i32, y: i32, delta: i32) -> bool {
+        let (ax, ay) = normalize_virtual_point(x, y);
+        let inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        mouseData: delta as u32,
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 2 }
     }
 
     pub fn inject_unicode_text(text: &str) -> bool {
@@ -348,98 +895,181 @@ mod win_impl {
         unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
     }
 
-    pub fn is_vk_down(vk: i32) -> bool {
-        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
-    }
+    type HookCallback = Box<dyn FnMut(serde_json::Value)>;
 
-    pub fn cursor_pos() -> (i32, i32) {
-        unsafe {
-            let mut pt = POINT::default();
-            if GetCursorPos(&mut pt).is_ok() {
-                (pt.x, pt.y)
-            } else {
-                (0, 0)
-            }
-        }
-    }
-
-    /// 后台轮询捕获 Windows 键鼠状态变化，回调标准前端 `InputEventData` JSON
-    pub fn spawn_input_poller<F>(
-        stop: Arc<AtomicBool>,
+    struct HookState {
         ignore_moves: bool,
-        mut on_event: F,
-    ) where
-        F: FnMut(serde_json::Value) + Send + 'static,
-    {
-        std::thread::spawn(move || {
-            let mut prev = [false; 256];
-            for (vk, slot) in prev.iter_mut().enumerate().take(255).skip(1) {
-                *slot = is_vk_down(vk as i32);
-            }
-            let (mut last_x, mut last_y) = cursor_pos();
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (cx, cy) = cursor_pos();
-                if !ignore_moves && (cx != last_x || cy != last_y) {
-                    last_x = cx;
-                    last_y = cy;
-                    on_event(serde_json::json!({
-                        "kind": "mouse",
-                        "action": "move",
-                        "button": "left",
-                        "x": cx,
-                        "y": cy
-                    }));
-                } else {
-                    last_x = cx;
-                    last_y = cy;
-                }
+        last_move: Option<(i32, i32, std::time::Instant)>,
+        callback: HookCallback,
+    }
 
+    thread_local! {
+        static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn ll_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            let down = match msg {
+                WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+                WM_KEYUP | WM_SYSKEYUP => Some(false),
+                _ => None,
+            };
+            if let Some(is_down) = down {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let raw_vk = kb.vkCode as u16;
+                // 合并左右修饰键到通用 VK，避免重复与不对称
+                let vk = match raw_vk {
+                    0xA0 | 0xA1 => 0x10,
+                    0xA2 | 0xA3 => 0x11,
+                    0xA4 | 0xA5 => 0x12,
+                    other => other,
+                };
                 let ctrl = is_vk_down(0x11);
                 let alt = is_vk_down(0x12);
                 let shift = is_vk_down(0x10);
                 let meta = is_vk_down(0x5B) || is_vk_down(0x5C);
-
-                for (vk, slot) in prev.iter_mut().enumerate().take(255).skip(1) {
-                    // 跳过左右区分修饰键以免与通用 VK_SHIFT/CONTROL/MENU 重复上报
-                    if matches!(vk, 0xA0..=0xA5) {
-                        continue;
-                    }
-                    let down = is_vk_down(vk as i32);
-                    if down == *slot {
-                        continue;
-                    }
-                    *slot = down;
-                    let mouse_btn = match vk {
-                        0x01 => Some("left"),
-                        0x02 => Some("right"),
-                        0x04 => Some("middle"),
-                        _ => None,
-                    };
-                    if let Some(button) = mouse_btn {
-                        on_event(serde_json::json!({
-                            "kind": "mouse",
-                            "action": if down { "down" } else { "up" },
-                            "button": button,
-                            "x": cx,
-                            "y": cy
-                        }));
-                    } else if vk >= 0x08 {
-                        on_event(serde_json::json!({
+                HOOK_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        (st.callback)(serde_json::json!({
                             "kind": "key",
                             "vk": vk,
-                            "down": down,
+                            "down": is_down,
                             "ctrl": ctrl,
                             "alt": alt,
                             "shift": shift,
                             "meta": meta
                         }));
                     }
+                });
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+
+    unsafe extern "system" fn ll_mouse_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let x = ms.pt.x;
+            let y = ms.pt.y;
+            HOOK_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    match msg {
+                        WM_LBUTTONDOWN => (st.callback)(serde_json::json!({
+                            "kind": "mouse", "action": "down", "button": "left", "x": x, "y": y
+                        })),
+                        WM_LBUTTONUP => (st.callback)(serde_json::json!({
+                            "kind": "mouse", "action": "up", "button": "left", "x": x, "y": y
+                        })),
+                        WM_RBUTTONDOWN => (st.callback)(serde_json::json!({
+                            "kind": "mouse", "action": "down", "button": "right", "x": x, "y": y
+                        })),
+                        WM_RBUTTONUP => (st.callback)(serde_json::json!({
+                            "kind": "mouse", "action": "up", "button": "right", "x": x, "y": y
+                        })),
+                        WM_MBUTTONDOWN => (st.callback)(serde_json::json!({
+                            "kind": "mouse", "action": "down", "button": "middle", "x": x, "y": y
+                        })),
+                        WM_MBUTTONUP => (st.callback)(serde_json::json!({
+                            "kind": "mouse", "action": "up", "button": "middle", "x": x, "y": y
+                        })),
+                        WM_MOUSEWHEEL => {
+                            let delta = ((ms.mouseData >> 16) as i16) as i32;
+                            if delta != 0 {
+                                (st.callback)(serde_json::json!({
+                                    "kind": "wheel", "x": x, "y": y, "delta": delta
+                                }));
+                            }
+                        }
+                        WM_MOUSEMOVE if !st.ignore_moves => {
+                            let now = std::time::Instant::now();
+                            let emit = match st.last_move {
+                                Some((lx, ly, lt)) => {
+                                    (lx != x || ly != y) && lt.elapsed().as_millis() >= 16
+                                }
+                                None => true,
+                            };
+                            if emit {
+                                st.last_move = Some((x, y, now));
+                                (st.callback)(serde_json::json!({
+                                    "kind": "mouse", "action": "move", "button": "left", "x": x, "y": y
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+
+    /// 使用原生 Win32 低级键鼠钩子（WH_KEYBOARD_LL + WH_MOUSE_LL）零漏帧捕获真实键鼠与滚轮事件
+    pub fn spawn_input_poller<F>(
+        stop: Arc<AtomicBool>,
+        ignore_moves: bool,
+        on_event: F,
+    ) where
+        F: FnMut(serde_json::Value) + Send + 'static,
+    {
+        std::thread::spawn(move || {
+            // 等待点击“开始录制”按钮的鼠标左键松开，避免第一步录进多余的左键抬起
+            wait_lbutton_release(1000);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let tid = unsafe { GetCurrentThreadId() };
+            let stop_watcher = stop.clone();
+            std::thread::spawn(move || {
+                while !stop_watcher.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            });
+
+            HOOK_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(HookState {
+                    ignore_moves,
+                    last_move: None,
+                    callback: Box::new(on_event),
+                });
+            });
+
+            unsafe {
+                let hmod = GetModuleHandleW(PCWSTR::null()).ok().map(HINSTANCE::from);
+                let kb_hook: Option<HHOOK> =
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0).ok();
+                let ms_hook: Option<HHOOK> =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hmod, 0).ok();
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if let Some(h) = kb_hook {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                if let Some(h) = ms_hook {
+                    let _ = UnhookWindowsHookEx(h);
                 }
             }
+
+            HOOK_STATE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
         });
     }
 
@@ -452,8 +1082,20 @@ mod win_impl {
         fn key_up(&self, vk: u16) {
             let _ = inject_key_up(vk);
         }
+        fn mouse_move(&self, x: i32, y: i32) {
+            let _ = inject_mouse_move(x, y);
+        }
+        fn mouse_down(&self, x: i32, y: i32, button: &str) {
+            let _ = inject_mouse_down(x, y, button);
+        }
+        fn mouse_up(&self, x: i32, y: i32, button: &str) {
+            let _ = inject_mouse_up(x, y, button);
+        }
         fn mouse_click(&self, x: i32, y: i32, button: &str) {
             let _ = inject_mouse_click(x, y, button);
+        }
+        fn mouse_wheel(&self, x: i32, y: i32, delta: i32) {
+            let _ = inject_mouse_wheel(x, y, delta);
         }
         fn inject_text(&self, text: &str) {
             let _ = inject_unicode_text(text);
@@ -630,18 +1272,25 @@ impl ToolService for ColorService {
                 "pick" => {
                     #[cfg(windows)]
                     {
-                        let (x, y, c) = win_impl::sample_cursor_pixel()?;
-                        let hex = c.to_hex();
-                        Ok(json!({
-                            "ok": true,
-                            "x": x,
-                            "y": y,
-                            "color": hex,
-                            "hex": hex,
-                            "r": c.r,
-                            "g": c.g,
-                            "b": c.b
-                        }))
+                        let picked =
+                            tokio::task::spawn_blocking(win_impl::pick_screen_color_interactive)
+                                .await
+                                .map_err(|e| anyhow!("取色线程异常: {e}"))??;
+                        if let Some((x, y, c)) = picked {
+                            let hex = c.to_hex();
+                            Ok(json!({
+                                "ok": true,
+                                "x": x,
+                                "y": y,
+                                "color": hex,
+                                "hex": hex,
+                                "r": c.r,
+                                "g": c.g,
+                                "b": c.b
+                            }))
+                        } else {
+                            Ok(Value::Null)
+                        }
                     }
                     #[cfg(not(windows))]
                     {
@@ -665,17 +1314,26 @@ fn parse_hex_color(s: &str) -> Option<RgbColor> {
     Some(RgbColor { r, g, b })
 }
 
-fn convert_frontend_steps(raw_steps: &[Value]) -> Vec<MacroStep> {
+/// 将前端宏步骤完整转换为回放引擎步骤：严格保留每一步前置 `delayMs`，完整还原键鼠按下/移动/抬起/滚轮与颜色等待模式
+pub fn convert_frontend_steps(raw_steps: &[Value]) -> Vec<MacroStep> {
     let mut out = Vec::new();
     for s in raw_steps {
         if !s.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
             continue;
         }
-        match s.get("type").and_then(Value::as_str).unwrap_or("") {
-            "delay" => {
-                let ms = s.get("delayMs").and_then(Value::as_u64).unwrap_or(0);
-                out.push(MacroStep::Delay { ms });
-            }
+        let step_type = s.get("type").and_then(Value::as_str).unwrap_or("");
+        let delay_ms = s.get("delayMs").and_then(Value::as_u64).unwrap_or(0);
+
+        if step_type == "delay" {
+            out.push(MacroStep::Delay { ms: delay_ms });
+            continue;
+        }
+
+        if delay_ms > 0 {
+            out.push(MacroStep::Delay { ms: delay_ms });
+        }
+
+        match step_type {
             "text" => {
                 if let Some(t) = s.get("text").and_then(Value::as_str) {
                     out.push(MacroStep::Text { text: t.to_string() });
@@ -691,12 +1349,18 @@ fn convert_frontend_steps(raw_steps: &[Value]) -> Vec<MacroStep> {
                         .and_then(parse_hex_color)
                         .unwrap_or(RgbColor { r: 0, g: 0, b: 0 });
                     let tolerance = w.get("tolerance").and_then(Value::as_u64).unwrap_or(10) as u8;
+                    let mode = w
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("appear")
+                        .to_string();
                     let timeout_ms = w.get("timeoutMs").and_then(Value::as_u64).unwrap_or(5000);
                     out.push(MacroStep::WaitColor {
                         x,
                         y,
                         target,
                         tolerance,
+                        mode,
                         timeout_ms,
                     });
                 }
@@ -720,9 +1384,19 @@ fn convert_frontend_steps(raw_steps: &[Value]) -> Vec<MacroStep> {
                                 .and_then(Value::as_str)
                                 .unwrap_or("left")
                                 .to_string();
-                            if d.get("action").and_then(Value::as_str) == Some("down") {
-                                out.push(MacroStep::MouseClick { x, y, button });
+                            match d.get("action").and_then(Value::as_str).unwrap_or("") {
+                                "down" => out.push(MacroStep::MouseDown { x, y, button }),
+                                "up" => out.push(MacroStep::MouseUp { x, y, button }),
+                                "move" => out.push(MacroStep::MouseMove { x, y }),
+                                "click" => out.push(MacroStep::MouseClick { x, y, button }),
+                                _ => {}
                             }
+                        }
+                        "wheel" => {
+                            let x = d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+                            let y = d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+                            let delta = d.get("delta").and_then(Value::as_i64).unwrap_or(-120) as i32;
+                            out.push(MacroStep::MouseWheel { x, y, delta });
                         }
                         _ => {}
                     }
@@ -766,16 +1440,40 @@ impl MacroService {
         }
     }
 
-    async fn stop_recording_inner(&self, panel_id: &str, emit_event: bool) -> Value {
+    async fn stop_recording_inner(
+        &self,
+        panel_id: &str,
+        emit_event: bool,
+        trim_stop_click: bool,
+    ) -> Value {
         if let Some(stop) = self.record_stop.lock().await.take() {
             stop.store(true, Ordering::Relaxed);
         }
         self.recording.store(false, Ordering::SeqCst);
-        let steps = self
+        let mut steps = self
             .recorded_steps
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
+
+        // 点击 UI「停止录制」按钮时，剔除末尾对应的停止按钮左键点击（down+up 或未配对 down），避免回放误点停止按钮
+        if trim_stop_click {
+            let is_left = |v: &Value, act: &str| {
+                v.pointer("/data/kind").and_then(Value::as_str) == Some("mouse")
+                    && v.pointer("/data/button").and_then(Value::as_str) == Some("left")
+                    && v.pointer("/data/action").and_then(Value::as_str) == Some(act)
+            };
+            if steps.len() >= 2
+                && is_left(&steps[steps.len() - 1], "up")
+                && is_left(&steps[steps.len() - 2], "down")
+            {
+                steps.pop();
+                steps.pop();
+            } else if steps.last().is_some_and(|v| is_left(v, "down")) {
+                steps.pop();
+            }
+        }
+
         let count = steps.len();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -898,8 +1596,15 @@ impl ToolService for MacroService {
                 "macro:pick-point" => {
                     #[cfg(windows)]
                     {
-                        let (x, y, c) = win_impl::sample_cursor_pixel()?;
-                        Ok(json!({ "x": x, "y": y, "color": c.to_hex() }))
+                        let picked =
+                            tokio::task::spawn_blocking(win_impl::pick_screen_color_interactive)
+                                .await
+                                .map_err(|e| anyhow!("取点线程异常: {e}"))??;
+                        if let Some((x, y, c)) = picked {
+                            Ok(json!({ "x": x, "y": y, "color": c.to_hex() }))
+                        } else {
+                            Ok(Value::Null)
+                        }
                     }
                     #[cfg(not(windows))]
                     {
@@ -936,13 +1641,42 @@ impl ToolService for MacroService {
                                 payload: json!({
                                     "running": true,
                                     "loop": 1,
-                                    "loops": loops.max(1),
+                                    "loops": loops,
                                     "index": 0,
                                     "total": total
                                 }),
                             });
                             let performer = win_impl::Win32MacroPerformer;
-                            let res = run_macro_steps(&steps, loops, speed, cancel.clone(), &performer).await;
+                            let sink_prog = sink.clone();
+                            let pid_prog = pid.clone();
+                            let mut last_emit = Instant::now();
+                            let res = run_macro_steps_with_progress(
+                                &steps,
+                                loops,
+                                speed,
+                                cancel.clone(),
+                                &performer,
+                                |cur_loop, total_loops, index, total_len| {
+                                    if last_emit.elapsed() >= Duration::from_millis(60)
+                                        || index == total_len
+                                    {
+                                        last_emit = Instant::now();
+                                        sink_prog.emit(ToolEvent {
+                                            tool: "macro".into(),
+                                            panel_id: pid_prog.clone(),
+                                            event_type: "play".into(),
+                                            payload: json!({
+                                                "running": true,
+                                                "loop": cur_loop,
+                                                "loops": total_loops,
+                                                "index": index,
+                                                "total": total_len
+                                            }),
+                                        });
+                                    }
+                                },
+                            )
+                            .await;
                             playing.store(false, Ordering::SeqCst);
                             let elapsed_ms = started.elapsed().as_millis() as u64;
                             let result_payload = match res {
@@ -969,7 +1703,7 @@ impl ToolService for MacroService {
                                 payload: json!({
                                     "running": false,
                                     "loop": loops.max(1),
-                                    "loops": loops.max(1),
+                                    "loops": loops,
                                     "index": total,
                                     "total": total,
                                     "result": result_payload
@@ -1094,11 +1828,15 @@ impl ToolService for MacroService {
                         let steps_buf = self.recorded_steps.clone();
                         let sink = self.sink.clone();
                         let pid = panel_id.to_string();
-                        let mut last_ts = Instant::now();
+                        let mut last_ts: Option<Instant> = None;
                         let mut seq = 0u64;
                         win_impl::spawn_input_poller(stop, ignore_moves, move |data| {
-                            let delay_ms = last_ts.elapsed().as_millis().min(60_000) as u64;
-                            last_ts = Instant::now();
+                            let now = Instant::now();
+                            // 第一步不附加等待时间，后续步骤精确记录与上一步的时间间隔
+                            let delay_ms = last_ts
+                                .map(|prev| prev.elapsed().as_millis().min(60_000) as u64)
+                                .unwrap_or(0);
+                            last_ts = Some(now);
                             seq += 1;
                             let step = json!({
                                 "id": format!("rec-{seq}"),
@@ -1136,7 +1874,13 @@ impl ToolService for MacroService {
                         }))
                     }
                 }
-                "record:stop" => Ok(self.stop_recording_inner(panel_id, true).await),
+                "record:stop" => {
+                    let from_btn = payload
+                        .get("fromButton")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Ok(self.stop_recording_inner(panel_id, true, from_btn).await)
+                }
                 "play:status" => Ok(json!({ "playing": self.playing.load(Ordering::Relaxed) })),
                 "record:status" => Ok(json!({ "recording": self.recording.load(Ordering::Relaxed) })),
                 _ => Err(anyhow!("macro 服务未知操作: {action}")),
@@ -1149,7 +1893,7 @@ impl ToolService for MacroService {
             self.cancel_flag.store(true, Ordering::Relaxed);
             self.playing.store(false, Ordering::SeqCst);
             if self.recording.load(Ordering::Relaxed) {
-                let _ = self.stop_recording_inner(panel_id, false).await;
+                let _ = self.stop_recording_inner(panel_id, false, false).await;
             }
             Ok(())
         })
@@ -1162,16 +1906,50 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     struct MockPerformer {
+        events: StdMutex<Vec<String>>,
         ups: StdMutex<Vec<u16>>,
+        mouse_ups: StdMutex<Vec<String>>,
         pixel: RgbColor,
     }
     impl MacroPerformer for MockPerformer {
-        fn key_down(&self, _vk: u16) {}
+        fn key_down(&self, vk: u16) {
+            self.events.lock().unwrap().push(format!("kd:{vk}"));
+        }
         fn key_up(&self, vk: u16) {
+            self.events.lock().unwrap().push(format!("ku:{vk}"));
             self.ups.lock().unwrap().push(vk);
         }
-        fn mouse_click(&self, _x: i32, _y: i32, _button: &str) {}
-        fn inject_text(&self, _text: &str) {}
+        fn mouse_move(&self, x: i32, y: i32) {
+            self.events.lock().unwrap().push(format!("mm:{x},{y}"));
+        }
+        fn mouse_down(&self, x: i32, y: i32, button: &str) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("md:{button}@{x},{y}"));
+        }
+        fn mouse_up(&self, x: i32, y: i32, button: &str) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("mu:{button}@{x},{y}"));
+            self.mouse_ups.lock().unwrap().push(button.to_string());
+        }
+        fn mouse_click(&self, x: i32, y: i32, button: &str) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("mc:{button}@{x},{y}"));
+        }
+        fn mouse_wheel(&self, x: i32, y: i32, delta: i32) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("mw:{delta}@{x},{y}"));
+        }
+        fn inject_text(&self, text: &str) {
+            self.events.lock().unwrap().push(format!("txt:{text}"));
+        }
         fn sample_pixel(&self, _x: i32, _y: i32) -> Result<RgbColor> {
             Ok(self.pixel)
         }
@@ -1200,25 +1978,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn convert_and_replay_preserves_delays_mouse_drag_and_wheel() {
+        let raw = vec![
+            json!({
+                "enabled": true,
+                "type": "input",
+                "delayMs": 0,
+                "data": { "kind": "mouse", "action": "down", "button": "left", "x": 100, "y": 200 }
+            }),
+            json!({
+                "enabled": true,
+                "type": "input",
+                "delayMs": 30,
+                "data": { "kind": "mouse", "action": "move", "button": "left", "x": 300, "y": 400 }
+            }),
+            json!({
+                "enabled": true,
+                "type": "input",
+                "delayMs": 20,
+                "data": { "kind": "mouse", "action": "up", "button": "left", "x": 300, "y": 400 }
+            }),
+            json!({
+                "enabled": true,
+                "type": "input",
+                "delayMs": 10,
+                "data": { "kind": "wheel", "x": 300, "y": 400, "delta": -120 }
+            }),
+        ];
+        let steps = convert_frontend_steps(&raw);
+        let perf = MockPerformer {
+            events: StdMutex::new(Vec::new()),
+            ups: StdMutex::new(Vec::new()),
+            mouse_ups: StdMutex::new(Vec::new()),
+            pixel: RgbColor { r: 0, g: 0, b: 0 },
+        };
+        let t0 = Instant::now();
+        run_macro_steps(&steps, 1, 1.0, Arc::new(AtomicBool::new(false)), &perf)
+            .await
+            .unwrap();
+        assert!(t0.elapsed().as_millis() >= 45);
+        assert_eq!(
+            *perf.events.lock().unwrap(),
+            vec![
+                "md:left@100,200",
+                "mm:300,400",
+                "mu:left@300,400",
+                "mw:-120@300,400"
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn macro_runner_waits_color_and_releases_stuck_keys_on_timeout() {
         let perf = MockPerformer {
+            events: StdMutex::new(Vec::new()),
             ups: StdMutex::new(Vec::new()),
+            mouse_ups: StdMutex::new(Vec::new()),
             pixel: RgbColor { r: 10, g: 20, b: 30 },
         };
         let steps = vec![
             MacroStep::KeyDown { vk: 0x10 },
+            MacroStep::MouseDown {
+                x: 5,
+                y: 5,
+                button: "left".into(),
+            },
             MacroStep::WaitColor {
                 x: 10,
                 y: 10,
                 target: RgbColor { r: 255, g: 0, b: 0 },
                 tolerance: 3,
+                mode: "appear".into(),
                 timeout_ms: 40,
             },
         ];
         let res = run_macro_steps(&steps, 1, 1.0, Arc::new(AtomicBool::new(false)), &perf).await;
         assert!(res.is_err());
-        // 即使等待颜色超时失败，按下的 Shift (0x10) 也必须被自动释放
+        // 即使等待颜色超时失败，按下的 Shift (0x10) 与鼠标左键也必须被自动释放
         assert_eq!(*perf.ups.lock().unwrap(), vec![0x10]);
+        assert_eq!(*perf.mouse_ups.lock().unwrap(), vec!["left".to_string()]);
     }
 
     #[tokio::test]

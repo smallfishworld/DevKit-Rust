@@ -206,7 +206,7 @@ async function startRecord(): Promise<void> {
 }
 
 function stopRecord(): void {
-  void window.api.invoke('macro', 'record:stop', props.panelId)
+  void window.api.invoke('macro', 'record:stop', props.panelId, { fromButton: true })
 }
 
 function playMacro(macro: MacroFile): void {
