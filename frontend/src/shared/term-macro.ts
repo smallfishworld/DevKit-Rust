@@ -33,6 +33,8 @@ export interface QuickCmd {
   name: string
   /** 分组名（空 = 未分组） */
   group?: string
+  /** 图标标识：`preset:<id>` 或 `data:image/...`；缺省时按命令类型自动回落默认图标 */
+  icon?: string
   steps: QuickCmdStep[]
 }
 
@@ -85,8 +87,9 @@ export function stepPreview(st: QuickCmdStep): string {
 }
 
 /** 兼容旧版单命令格式（{mode,text,newline}）→ 新步骤格式；保留分组 */
-export function migrateQuickCmd(c: { name: string; group?: string; mode?: string; text?: string; newline?: string } | QuickCmd): QuickCmd {
-  const anyC = c as { steps?: QuickCmdStep[]; mode?: string; text?: string; newline?: string }
+export function migrateQuickCmd(c: { name: string; group?: string; icon?: string; mode?: string; text?: string; newline?: string } | QuickCmd): QuickCmd {
+  const anyC = c as { steps?: QuickCmdStep[]; icon?: string; mode?: string; text?: string; newline?: string }
+  const icon = typeof anyC.icon === 'string' && anyC.icon.trim() ? anyC.icon.trim() : undefined
   if (Array.isArray(anyC.steps)) {
     // 旧版「设备动作」步骤已随该子系统移除：导入时直接丢弃，避免回放时卡在未知步骤
     const steps = anyC.steps
@@ -101,11 +104,12 @@ export function migrateQuickCmd(c: { name: string; group?: string; mode?: string
         }
         return step
       })
-    return { name: c.name, group: (c as QuickCmd).group ?? '', steps }
+    return { name: c.name, group: (c as QuickCmd).group ?? '', ...(icon ? { icon } : {}), steps }
   }
   return {
     name: c.name,
     group: c.group ?? '',
+    ...(icon ? { icon } : {}),
     steps: [
       {
         type: 'cmd',

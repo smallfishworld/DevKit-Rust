@@ -4,7 +4,7 @@
  * 左侧列表 + 无弹窗录制 + 多步骤编辑（命令 / 延时 / 按键）
  * 宏库与录制状态为全局共享（composables/useTermMacros）
  */
-import { computed, onMounted, onUnmounted, reactive, ref, watch, watchEffect } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch, watchEffect } from 'vue'
 import { usePanelMessage } from '@renderer/composables/panelOverlays'
 import { usePanelDocument } from '@renderer/composables/usePanelWindow'
 import {
@@ -27,6 +27,11 @@ import type { QuickCmd, QuickCmdStep, PluginActionReference, PluginMacroAction }
 import { TERM_KEYS, keyName, stepPreview, resolveDropInsertion, validatePlayback } from '../../../shared/term-macro'
 import { useTermMacros } from '../composables/useTermMacros'
 import { pluginActionKey } from './plugin-config-form'
+import {
+  QUICK_CMD_ICON_PRESETS,
+  compressIconFileToDataUrl,
+  resolveQuickCmdIcon
+} from './quick-cmd-icons'
 import { useI18n } from 'vue-i18n'
 
 const ElMessage = usePanelMessage()
@@ -77,9 +82,47 @@ const {
 const cmdDlg = ref(false)
 /** 正在编辑的宏索引；-1 = 新增 */
 const cmdEditIdx = ref(-1)
-const cmdDraft = reactive<QuickCmd>({ name: '', group: '', steps: [] })
+const cmdDraft = reactive<QuickCmd>({ name: '', group: '', icon: '', steps: [] })
+const iconPopoverOpen = ref(false)
+const iconFileInputRef = ref<HTMLInputElement | null>(null)
 const pluginActions = ref<PluginMacroAction[]>([])
 const pluginConfigError = ref('')
+
+const draftResolvedIcon = computed(() => resolveQuickCmdIcon(cmdDraft))
+
+function selectPresetIcon(id: string): void {
+  cmdDraft.icon = `preset:${id}`
+  iconPopoverOpen.value = false
+}
+
+function resetDraftIcon(): void {
+  cmdDraft.icon = ''
+  iconPopoverOpen.value = false
+}
+
+function triggerIconUpload(): void {
+  iconFileInputRef.value?.click()
+}
+
+async function onIconFileSelected(e: Event): Promise<void> {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (!/^image\/(png|svg\+xml|webp|x-icon|vnd\.microsoft\.icon|jpeg|gif)$/.test(file.type) && !/\.(png|svg|webp|ico|jpe?g|gif)$/i.test(file.name)) {
+    ElMessage.warning(t('quickCmdUi.iconImportInvalid'))
+    return
+  }
+  try {
+    cmdDraft.icon = await compressIconFileToDataUrl(file)
+    iconPopoverOpen.value = false
+  } catch (err) {
+    const code = err instanceof Error ? err.message : ''
+    ElMessage.warning(
+      code === 'FILE_TOO_LARGE' ? t('quickCmdUi.iconImportInvalid') : t('quickCmdUi.iconImportFailed')
+    )
+  }
+}
 
 async function refreshPluginActions(): Promise<void> {
   if (!props.getPluginActions) return
@@ -145,9 +188,21 @@ async function onRename(): Promise<void> {
   ElMessage.success(t('quickCmd.renamed'))
 }
 
-// ---------- 分组展示与筛选 ----------
-/** 快速筛选关键词 */
+// ---------- 分组展示与按需筛选 ----------
+/** 按需展开的筛选栏开关与关键词 */
+const searchOpen = ref(false)
 const searchQuery = ref('')
+const searchInputRef = ref<HTMLInputElement | null>(null)
+
+function toggleSearch(): void {
+  if (searchOpen.value) {
+    searchOpen.value = false
+    searchQuery.value = ''
+  } else {
+    searchOpen.value = true
+    void nextTick(() => searchInputRef.value?.focus())
+  }
+}
 /** 已收起的分组名集合 */
 const collapsed = ref(new Set<string>())
 /** 带分组的展示结构：分组按声明顺序（支持拖动排序），未分组在后；已声明的空分组也展示 */
@@ -251,11 +306,13 @@ function openCmdDlg(idx = -1, steps?: QuickCmdStep[], prefillGroup?: string): vo
   const src = idx >= 0 ? quickCmds.value[idx] : undefined
   cmdDraft.name = src?.name ?? ''
   cmdDraft.group = src?.group ?? prefillGroup ?? ''
+  cmdDraft.icon = src?.icon ?? ''
   cmdDraft.steps = src
     ? JSON.parse(JSON.stringify(src.steps))
     : steps
       ? JSON.parse(JSON.stringify(steps))
       : []
+  iconPopoverOpen.value = false
   cmdDlg.value = true
   void refreshPluginActions()
 }
@@ -269,10 +326,12 @@ async function onSaveCmd(): Promise<void> {
     ElMessage.warning(pluginConfigError.value || t('quickCmd.choosePlugin'))
     return
   }
+  const iconVal = (cmdDraft.icon ?? '').trim()
   await saveCmd(
     {
       name: cmdDraft.name.trim(),
       group: cmdDraft.group?.trim() ?? '',
+      ...(iconVal ? { icon: iconVal } : {}),
       steps: JSON.parse(JSON.stringify(cmdDraft.steps))
     },
     cmdEditIdx.value
@@ -641,6 +700,17 @@ async function onImport(): Promise<void> {
         <span v-if="quickCmds.length > 0" class="cmd-total-pill">{{ quickCmds.length }}</span>
       </div>
       <div class="cmd-head-actions">
+        <el-tooltip v-if="quickCmds.length > 0" :content="t('quickCmdUi.toggleSearchTitle')" placement="top">
+          <button
+            type="button"
+            class="head-icon-btn"
+            :class="{ 'is-active': searchOpen }"
+            :aria-label="t('quickCmdUi.toggleSearchTitle')"
+            @click="toggleSearch"
+          >
+            <el-icon :size="13"><Search /></el-icon>
+          </button>
+        </el-tooltip>
         <el-tooltip
           :content="t(recording ? 'quickCmd.stopRecording' : 'quickCmd.startRecording')"
           placement="top"
@@ -686,21 +756,21 @@ async function onImport(): Promise<void> {
       </div>
     </div>
 
-    <!-- 快捷筛选栏（有命令时展示） -->
-    <div v-if="quickCmds.length > 0" class="cmd-search">
+    <!-- 快捷筛选栏（按需点击 🔍 展开，平时不占高度） -->
+    <div v-if="searchOpen && quickCmds.length > 0" class="cmd-search">
       <el-icon class="cmd-search-icon" :size="12"><Search /></el-icon>
       <input
+        ref="searchInputRef"
         v-model="searchQuery"
         type="text"
         class="cmd-search-input"
         :placeholder="t('quickCmdUi.searchPlaceholder')"
-        @keydown.esc.stop="searchQuery = ''"
+        @keydown.esc.stop="toggleSearch"
       />
       <button
-        v-if="searchQuery"
         type="button"
         class="cmd-search-clear"
-        @click="searchQuery = ''"
+        @click="searchQuery ? (searchQuery = '') : toggleSearch()"
       >
         <el-icon :size="11"><Close /></el-icon>
       </button>
@@ -789,22 +859,29 @@ async function onImport(): Promise<void> {
             @click="onItemClick(it.cmd.name, $event)"
             @pointerdown="onItemPointerDown(it.cmd.name, $event)"
           >
-            <span class="cmd-play-ico" aria-hidden="true">
-              <el-icon :size="12"><VideoPlay /></el-icon>
+            <span class="cmd-ico" aria-hidden="true">
+              <img
+                v-if="resolveQuickCmdIcon(it.cmd).kind === 'image'"
+                :src="(resolveQuickCmdIcon(it.cmd) as { kind: 'image'; src: string }).src"
+                class="cmd-ico-img"
+                alt=""
+              />
+              <el-icon
+                v-else
+                :size="13"
+                :style="{ color: (resolveQuickCmdIcon(it.cmd) as { kind: 'preset'; preset: { color: string } }).preset.color }"
+              >
+                <component :is="(resolveQuickCmdIcon(it.cmd) as { kind: 'preset'; preset: { component: object } }).preset.component" />
+              </el-icon>
             </span>
-            <div class="cmd-body">
-              <div class="cmd-top-line">
-                <span class="cmd-name">{{ it.cmd.name }}</span>
-                <span
-                  v-if="cmdKindBadge(it.cmd)"
-                  class="cmd-badge"
-                  :class="`is-${cmdKindBadge(it.cmd)?.tone}`"
-                >
-                  {{ cmdKindBadge(it.cmd)?.text }}
-                </span>
-              </div>
-              <div class="cmd-preview">{{ cmdPreviewLine(it.cmd) }}</div>
-            </div>
+            <span class="cmd-name">{{ it.cmd.name }}</span>
+            <span
+              v-if="cmdKindBadge(it.cmd)"
+              class="cmd-badge"
+              :class="`is-${cmdKindBadge(it.cmd)?.tone}`"
+            >
+              {{ cmdKindBadge(it.cmd)?.text }}
+            </span>
             <span class="cmd-ops">
               <button type="button" class="mini-icon-btn" @click.stop="copyCmd(it.cmd.name)">
                 <el-icon :size="12"><CopyDocument /></el-icon>
@@ -845,22 +922,29 @@ async function onImport(): Promise<void> {
         @click="onItemClick(it.cmd.name, $event)"
         @pointerdown="onItemPointerDown(it.cmd.name, $event)"
       >
-        <span class="cmd-play-ico" aria-hidden="true">
-          <el-icon :size="12"><VideoPlay /></el-icon>
+        <span class="cmd-ico" aria-hidden="true">
+          <img
+            v-if="resolveQuickCmdIcon(it.cmd).kind === 'image'"
+            :src="(resolveQuickCmdIcon(it.cmd) as { kind: 'image'; src: string }).src"
+            class="cmd-ico-img"
+            alt=""
+          />
+          <el-icon
+            v-else
+            :size="13"
+            :style="{ color: (resolveQuickCmdIcon(it.cmd) as { kind: 'preset'; preset: { color: string } }).preset.color }"
+          >
+            <component :is="(resolveQuickCmdIcon(it.cmd) as { kind: 'preset'; preset: { component: object } }).preset.component" />
+          </el-icon>
         </span>
-        <div class="cmd-body">
-          <div class="cmd-top-line">
-            <span class="cmd-name">{{ it.cmd.name }}</span>
-            <span
-              v-if="cmdKindBadge(it.cmd)"
-              class="cmd-badge"
-              :class="`is-${cmdKindBadge(it.cmd)?.tone}`"
-            >
-              {{ cmdKindBadge(it.cmd)?.text }}
-            </span>
-          </div>
-          <div class="cmd-preview">{{ cmdPreviewLine(it.cmd) }}</div>
-        </div>
+        <span class="cmd-name">{{ it.cmd.name }}</span>
+        <span
+          v-if="cmdKindBadge(it.cmd)"
+          class="cmd-badge"
+          :class="`is-${cmdKindBadge(it.cmd)?.tone}`"
+        >
+          {{ cmdKindBadge(it.cmd)?.text }}
+        </span>
         <span class="cmd-ops">
           <button type="button" class="mini-icon-btn" @click.stop="copyCmd(it.cmd.name)">
             <el-icon :size="12"><CopyDocument /></el-icon>
@@ -951,7 +1035,69 @@ async function onImport(): Promise<void> {
     >
       <el-form label-width="70px" size="small" @submit.prevent>
         <el-form-item :label="t('quickCmdUi.fieldName')">
-          <el-input v-model="cmdDraft.name" :placeholder="t('quickCmdUi.cmdNamePlaceholder')" />
+          <div class="name-with-icon">
+            <el-popover
+              v-model:visible="iconPopoverOpen"
+              trigger="click"
+              placement="bottom-start"
+              :width="312"
+            >
+              <template #reference>
+                <button
+                  type="button"
+                  class="icon-pick-btn"
+                  :title="t('quickCmdUi.chooseIconTitle')"
+                >
+                  <img
+                    v-if="draftResolvedIcon.kind === 'image'"
+                    :src="draftResolvedIcon.src"
+                    class="cmd-ico-img"
+                    alt=""
+                  />
+                  <el-icon v-else :size="15" :style="{ color: draftResolvedIcon.preset.color }">
+                    <component :is="draftResolvedIcon.preset.component" />
+                  </el-icon>
+                </button>
+              </template>
+              <div class="icon-picker">
+                <div class="icon-grid">
+                  <button
+                    v-for="p in QUICK_CMD_ICON_PRESETS"
+                    :key="p.id"
+                    type="button"
+                    class="icon-cell"
+                    :class="{ active: cmdDraft.icon === `preset:${p.id}` }"
+                    :title="p.label"
+                    @click="selectPresetIcon(p.id)"
+                  >
+                    <el-icon :size="15" :style="{ color: p.color }">
+                      <component :is="p.component" />
+                    </el-icon>
+                  </button>
+                </div>
+                <div class="icon-picker-foot">
+                  <input
+                    ref="iconFileInputRef"
+                    type="file"
+                    accept="image/png,image/svg+xml,image/webp,image/x-icon,image/jpeg,image/gif"
+                    style="display: none"
+                    @change="onIconFileSelected"
+                  />
+                  <el-button size="small" :icon="Upload" @click="triggerIconUpload">
+                    {{ t('quickCmdUi.importIcon') }}
+                  </el-button>
+                  <el-button size="small" text @click="resetDraftIcon">
+                    {{ t('quickCmdUi.resetDefaultIcon') }}
+                  </el-button>
+                </div>
+              </div>
+            </el-popover>
+            <el-input
+              v-model="cmdDraft.name"
+              :placeholder="t('quickCmdUi.cmdNamePlaceholder')"
+              style="flex: 1"
+            />
+          </div>
         </el-form-item>
         <el-form-item :label="t('quickCmdUi.fieldGroup')">
           <el-autocomplete
@@ -1135,6 +1281,12 @@ async function onImport(): Promise<void> {
   border-color: color-mix(in srgb, var(--el-border-color) 65%, transparent);
 }
 
+.head-icon-btn.is-active {
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 14%, transparent);
+  border-color: color-mix(in srgb, var(--el-color-primary) 38%, transparent);
+}
+
 .head-icon-btn.is-recording {
   color: var(--el-color-danger);
   background: color-mix(in srgb, var(--el-color-danger) 14%, transparent);
@@ -1282,7 +1434,7 @@ async function onImport(): Promise<void> {
 .cmd-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -1332,9 +1484,10 @@ async function onImport(): Promise<void> {
 .cmd-group-head {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 6px;
-  border-radius: 6px;
+  gap: 4px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 5px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--el-text-color-secondary);
@@ -1405,33 +1558,35 @@ async function onImport(): Promise<void> {
 .cmd-group-body {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  margin-left: 10px;
-  padding-left: 8px;
+  gap: 2px;
+  margin-left: 8px;
+  padding-left: 6px;
   border-left: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 85%, transparent);
 }
 
-/* ---------- 命令卡片 ---------- */
+/* ---------- 单行高密度命令项（方案 A · 27px） ---------- */
 .cmd-item {
   position: relative;
   display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  padding: 7px 8px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 55%, transparent);
-  background: color-mix(in srgb, var(--el-fill-color-darker) 48%, transparent);
+  align-items: center;
+  gap: 6px;
+  height: 27px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   cursor: pointer;
   overflow: hidden;
+  flex: none;
   transition:
-    background 0.15s ease,
-    border-color 0.15s ease,
-    box-shadow 0.15s ease,
+    background 0.13s ease,
+    border-color 0.13s ease,
+    box-shadow 0.13s ease,
     transform 0.08s ease;
 }
 
 .cmd-item:hover {
-  background: color-mix(in srgb, var(--el-fill-color) 80%, transparent);
+  background: color-mix(in srgb, var(--el-fill-color) 82%, transparent);
   border-color: color-mix(in srgb, var(--el-color-primary) 42%, var(--el-border-color));
   box-shadow: inset 2px 0 0 var(--el-color-primary);
 }
@@ -1440,8 +1595,8 @@ async function onImport(): Promise<void> {
   transform: scale(0.992);
 }
 
-.cmd-item.is-muted .cmd-play-ico {
-  opacity: 0.4;
+.cmd-item.is-muted .cmd-ico {
+  opacity: 0.55;
 }
 
 .cmd-item.selected {
@@ -1463,38 +1618,22 @@ async function onImport(): Promise<void> {
   background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
 }
 
-.cmd-play-ico {
+.cmd-ico {
   flex: none;
-  margin-top: 2px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 4px;
-  color: var(--el-text-color-placeholder);
-  background: color-mix(in srgb, var(--el-fill-color) 65%, transparent);
-  transition: color 0.14s ease, background 0.14s ease;
+  width: 15px;
+  height: 15px;
+  border-radius: 3px;
+  overflow: hidden;
 }
 
-.cmd-item:hover .cmd-play-ico {
-  color: var(--el-color-primary);
-  background: color-mix(in srgb, var(--el-color-primary) 16%, transparent);
-}
-
-.cmd-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.cmd-top-line {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
+.cmd-ico-img {
+  width: 14px;
+  height: 14px;
+  object-fit: contain;
+  display: block;
 }
 
 .cmd-name {
@@ -1502,7 +1641,7 @@ async function onImport(): Promise<void> {
   min-width: 0;
   font-size: 12.5px;
   font-weight: 500;
-  line-height: 1.3;
+  line-height: 1;
   color: var(--el-text-color-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -1515,9 +1654,14 @@ async function onImport(): Promise<void> {
   font-family: var(--font-mono);
   font-weight: 600;
   line-height: 1;
-  padding: 2px 5px;
+  padding: 2px 4px;
   border-radius: 4px;
   letter-spacing: 0.02em;
+  transition: opacity 0.12s ease;
+}
+
+.cmd-item:hover .cmd-badge {
+  opacity: 0;
 }
 
 .cmd-badge.is-multi {
@@ -1535,34 +1679,23 @@ async function onImport(): Promise<void> {
   background: rgba(167, 139, 250, 0.15);
 }
 
-.cmd-preview {
-  font-size: 11px;
-  font-family: var(--font-mono);
-  line-height: 1.3;
-  color: var(--el-text-color-secondary);
-  opacity: 0.82;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* 悬浮操作胶囊：平滑渐入且不挤动标题布局 */
 .cmd-ops {
   position: absolute;
   top: 50%;
-  right: 5px;
+  right: 3px;
   transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
   gap: 1px;
-  padding: 2px 3px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--el-bg-color-overlay) 92%, var(--el-fill-color) 8%);
+  padding: 1px 3px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--el-bg-color-overlay) 94%, var(--el-fill-color) 6%);
   border: 1px solid color-mix(in srgb, var(--el-border-color) 70%, transparent);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.13s ease;
+  transition: opacity 0.12s ease;
 }
 
 .cmd-item:hover .cmd-ops {
@@ -1571,8 +1704,8 @@ async function onImport(): Promise<void> {
 }
 
 .mini-icon-btn {
-  width: 21px;
-  height: 21px;
+  width: 19px;
+  height: 19px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1693,6 +1826,77 @@ async function onImport(): Promise<void> {
   text-align: center;
   font-size: 12px;
   color: var(--el-text-color-placeholder);
+}
+
+/* ---------- 图标选择器 ---------- */
+.name-with-icon {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.icon-pick-btn {
+  flex: none;
+  width: 28px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid var(--el-border-color);
+  background: var(--el-fill-color-darker);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.icon-pick-btn:hover {
+  border-color: var(--el-color-primary);
+  background: var(--el-fill-color);
+}
+
+.icon-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.icon-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 4px;
+}
+
+.icon-cell {
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+
+.icon-cell:hover {
+  background: var(--el-fill-color);
+  border-color: var(--el-border-color);
+}
+
+.icon-cell.active {
+  background: color-mix(in srgb, var(--el-color-primary) 16%, transparent);
+  border-color: var(--el-color-primary);
+}
+
+.icon-picker-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 6px;
+  border-top: 1px solid var(--el-border-color-lighter);
 }
 
 /* ---------- 步骤编辑弹窗 ---------- */

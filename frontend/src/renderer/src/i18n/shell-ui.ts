@@ -82,7 +82,13 @@ export const shellUiMessages = {
       addCmdCta: '新建命令',
       recordCta: '录制',
       addToGroupIconTitle: '在此分组新增命令',
-      runCmdTitle: '点击执行：{preview}'
+      runCmdTitle: '点击执行：{preview}',
+      toggleSearchTitle: '筛选命令',
+      chooseIconTitle: '选择图标',
+      importIcon: '导入图片',
+      resetDefaultIcon: '默认图标',
+      iconImportInvalid: '仅支持导入 PNG / SVG / WebP / ICO / JPG 图片（≤2MB）',
+      iconImportFailed: '读取图标失败，请换一张图片重试'
     },
     sshExtra: {
       confirmDeletePreset: '确认删除所选预设',
@@ -190,7 +196,13 @@ export const shellUiMessages = {
       addCmdCta: 'New command',
       recordCta: 'Record',
       addToGroupIconTitle: 'Add command to group',
-      runCmdTitle: 'Click to run: {preview}'
+      runCmdTitle: 'Click to run: {preview}',
+      toggleSearchTitle: 'Filter commands',
+      chooseIconTitle: 'Choose icon',
+      importIcon: 'Import image',
+      resetDefaultIcon: 'Default icon',
+      iconImportInvalid: 'Only PNG / SVG / WebP / ICO / JPG images (<= 2 MB) are supported',
+      iconImportFailed: 'Failed to load icon image, please try another file'
     },
     sshExtra: {
       confirmDeletePreset: 'Confirm deleting selected preset',

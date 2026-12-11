@@ -246,6 +246,7 @@ export function useTermMacros() {
     const clone: QuickCmd = {
       name: newName,
       group: src.group ?? '',
+      ...(src.icon ? { icon: src.icon } : {}),
       steps: JSON.parse(JSON.stringify(src.steps))
     }
     quickCmds.value = [...quickCmds.value.filter((c) => c.name !== newName), clone]

@@ -28,6 +28,8 @@ pub struct ImportedMacro {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub steps: Vec<ImportedMacroStep>,
 }
 
@@ -68,6 +70,16 @@ pub fn import_devkit_macros_json(raw: &str) -> Result<MacroImportResult, String>
         let group = item
             .get("group")
             .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let icon = item
+            .get("icon")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 32_768
+                    && (s.starts_with("preset:") || s.starts_with("data:image/"))
+            })
             .map(ToOwned::to_owned);
         let mut steps = Vec::new();
         if let Some(arr) = item.get("steps").and_then(Value::as_array) {
@@ -122,7 +134,12 @@ pub fn import_devkit_macros_json(raw: &str) -> Result<MacroImportResult, String>
                 action_id: None,
             });
         }
-        macros.push(ImportedMacro { name, group, steps });
+        macros.push(ImportedMacro {
+            name,
+            group,
+            icon,
+            steps,
+        });
     }
 
     Ok(MacroImportResult {
@@ -189,6 +206,7 @@ pub fn import_moba_macros(raw: &str) -> Vec<ImportedMacro> {
             macros.push(ImportedMacro {
                 name: name.trim().to_string(),
                 group: None,
+                icon: None,
                 steps,
             });
         }
@@ -210,16 +228,19 @@ mod tests {
     }
 
     #[test]
-    fn imports_devkit_exported_list_json_preserving_group_and_step_fields() {
-        let raw = "\u{feff}{\"list\":[{\"name\":\"查看版本\",\"group\":\"调试\",\"steps\":[{\"type\":\"cmd\",\"text\":\"uname -a\",\"mode\":\"ascii\",\"crlf\":true},{\"type\":\"sleep\",\"ms\":200},{\"type\":\"key\",\"key\":\"\\r\"}]}]}";
+    fn imports_devkit_exported_list_json_preserving_group_icon_and_legacy_without_icon() {
+        let raw = "\u{feff}{\"list\":[{\"name\":\"查看版本\",\"group\":\"调试\",\"icon\":\"preset:cpu\",\"steps\":[{\"type\":\"cmd\",\"text\":\"uname -a\",\"mode\":\"ascii\",\"crlf\":true},{\"type\":\"sleep\",\"ms\":200},{\"type\":\"key\",\"key\":\"\\r\"}]},{\"name\":\"旧版命令\",\"steps\":[{\"type\":\"cmd\",\"text\":\"ls\",\"mode\":\"ascii\",\"crlf\":true}]}]}";
         let res = import_devkit_macros_json(raw).unwrap();
-        assert_eq!(res.macros.len(), 1);
+        assert_eq!(res.macros.len(), 2);
         assert_eq!(res.macros[0].name, "查看版本");
         assert_eq!(res.macros[0].group.as_deref(), Some("调试"));
+        assert_eq!(res.macros[0].icon.as_deref(), Some("preset:cpu"));
         assert_eq!(res.macros[0].steps.len(), 3);
         assert_eq!(res.macros[0].steps[0].step_type, "cmd");
         assert_eq!(res.macros[0].steps[0].crlf, Some(true));
         assert_eq!(res.macros[0].steps[0].mode.as_deref(), Some("ascii"));
+        assert_eq!(res.macros[1].name, "旧版命令");
+        assert_eq!(res.macros[1].icon, None);
     }
 
     #[test]
