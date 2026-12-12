@@ -9,3 +9,5 @@ pub mod plugin_contract;
 pub mod terminal_stream;
 pub mod transfer;
 pub mod vtguard;
+
+pub mod serial_rx;
