@@ -6,9 +6,9 @@ use crate::term_history::{
 use crate::win_serial::{open_win_overlapped, WinSerialControl};
 use crate::{BoxFuture, EventSink, HostUiBridge, ToolEvent, ToolService};
 use anyhow::{anyhow, Result};
-use devkit_core::codec::decode_bytes;
 use devkit_core::log_index::IndexedLogFile;
 use devkit_core::logtext::tx_audit_line;
+use devkit_core::serial_rx::SerialRxRedactor;
 use devkit_core::terminal_stream::OutputWindow;
 use devkit_core::transfer::{
     build_ymodem_block, build_ymodem_header_block, build_zmodem_bin_header,
@@ -20,7 +20,7 @@ use devkit_core::transfer::{
 };
 use devkit_core::vtguard::VtGuard;
 use devkit_plugins::bridge::{
-    SecretRedactor, StreamDataEvent, StreamHub, Transport, TransportSecretFn, TransportWriteFn,
+    StreamDataEvent, StreamHub, Transport, TransportWriteFn,
 };
 use serde_json::{json, Value};
 use serialport::{DataBits, FlowControl, Parity, StopBits};
@@ -145,27 +145,7 @@ where
     }))
 }
 
-/// HEX 显示每行字节数
-const HEX_BYTES_PER_LINE: usize = 16;
-/// HEX 显示下，接收间隔超过该时长则另起一行（让一帧协议数据独占一行，便于嵌入式抓包阅读）
 const HEX_IDLE_BREAK: Duration = Duration::from_millis(120);
-
-/// 把接收字节流格式化为 `48 65 6C 6C 6F ...` 的十六进制文本，每 16 字节换行；`col` 为当前行已输出字节数（跨批次保持）
-fn format_hex_stream(bytes: &[u8], col: &mut usize) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 3 + bytes.len() / HEX_BYTES_PER_LINE * 2 + 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02X}");
-        *col += 1;
-        if *col >= HEX_BYTES_PER_LINE {
-            out.push_str("\r\n");
-            *col = 0;
-        } else {
-            out.push(' ');
-        }
-    }
-    out
-}
 
 struct SerialSession {
     tx_queue: std_mpsc::Sender<TxPacket>,
@@ -173,10 +153,10 @@ struct SerialSession {
     stop_flag: Arc<AtomicBool>,
     transfer_cancel: Arc<AtomicBool>,
     encoding: Arc<StdMutex<String>>,
-    /// 终端以 HEX 十六进制显示接收数据（日志与插件仍保持文本/原始字节，不受影响）
+    /// HEX RX display; disk logs still receive redacted text.
     hex_view: Arc<AtomicBool>,
     output_window: Arc<StdMutex<OutputWindow>>,
-    redactor: Arc<StdMutex<SecretRedactor>>,
+    redactor: Arc<StdMutex<SerialRxRedactor>>,
     log_path: PathBuf,
     log_writer: SessionLogWriter,
     connection_id: u64,
@@ -415,7 +395,7 @@ impl SerialService {
             OUTPUT_MAX_IN_FLIGHT,
             OUTPUT_MAX_QUEUED,
         )));
-        let redactor = Arc::new(StdMutex::new(SecretRedactor::new()));
+        let redactor = Arc::new(StdMutex::new(SerialRxRedactor::default()));
 
         let log_dir = self.resolve_log_dir().await;
         let _ = fs::create_dir_all(&log_dir);
@@ -568,6 +548,10 @@ impl SerialService {
         let write_fn: TransportWriteFn = Arc::new(move |bytes: Vec<u8>, secret: bool| {
             let byte_len = bytes.len();
             let audit_line = if secret {
+                redactor_for_hub
+                    .lock()
+                    .map_err(|_| anyhow!("serial secret redactor unavailable"))?
+                    .register_transport(&bytes);
                 None
             } else {
                 let text = String::from_utf8_lossy(&bytes);
@@ -591,19 +575,9 @@ impl SerialService {
             });
             Ok(())
         });
-        let secret_fn: TransportSecretFn = Arc::new(move |secret: String| {
-            if let Ok(mut r) = redactor_for_hub.lock() {
-                r.register_secret(secret);
-            }
-        });
         let (connection_id, rx_pub) = {
             let mut hub = self.stream_hub.lock().await;
-            let cid = hub.register_session(
-                Transport::Serial,
-                panel_id,
-                Some(write_fn),
-                Some(secret_fn),
-            );
+            let cid = hub.register_session(Transport::Serial, panel_id, Some(write_fn), None);
             (cid, hub.rx_publisher())
         };
 
@@ -642,8 +616,8 @@ impl SerialService {
             let mut hex_col: usize = 0;
             let mut last_rx_at = Instant::now();
 
-            let mut flush_pending = |pending: &mut Vec<u8>| {
-                if pending.is_empty() {
+            let mut flush_pending = |pending: &mut Vec<u8>, finish: bool| {
+                if pending.is_empty() && !finish {
                     return;
                 }
                 let chunk_len = pending.len();
@@ -655,31 +629,50 @@ impl SerialService {
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| "utf8".into());
-                let decoded = decode_bytes(pending, &enc);
-                // HEX 显示：直接把原始字节格式化为十六进制文本（接收间隔较长时另起一行）
+                let safe = match red_clone.lock() {
+                    Ok(mut r) => {
+                        if finish {
+                            r.finish()
+                        } else {
+                            r.redact(pending)
+                        }
+                    }
+                    Err(_) => {
+                        pending.clear();
+                        sink.emit(ToolEvent {
+                            tool: "serial".into(),
+                            panel_id: pid.clone(),
+                            event_type: "error".into(),
+                            payload: json!({"message": "serial secret redactor unavailable; RX dropped"}),
+                        });
+                        return;
+                    }
+                };
+                if finish && safe.is_empty() {
+                    return;
+                }
+                let safe_text = safe.text(&enc);
                 let hex_text = if hex_clone.load(Ordering::Relaxed) {
                     let mut prefix = String::new();
-                    if hex_col > 0 && last_rx_at.elapsed() >= HEX_IDLE_BREAK {
+                    if !safe.is_empty() && hex_col > 0 && last_rx_at.elapsed() >= HEX_IDLE_BREAK {
                         prefix.push_str("\r\n");
                         hex_col = 0;
                     }
-                    let body = format_hex_stream(pending, &mut hex_col);
+                    let body = safe.hex(&mut hex_col);
                     Some(prefix + &body)
                 } else {
                     hex_col = 0;
                     None
                 };
                 last_rx_at = Instant::now();
-                let raw_bytes_for_plugin = if rx_pub.receiver_count() > 0 {
+                drop(safe);
+                // Protocol readers still require the exact original bytes.
+                let raw_bytes_for_plugin = if !pending.is_empty() && rx_pub.receiver_count() > 0 {
                     Some(pending.clone())
                 } else {
                     None
                 };
                 pending.clear();
-                let safe_text = red_clone
-                    .lock()
-                    .map(|mut r| r.redact_chunk(&decoded))
-                    .unwrap_or(decoded);
 
                 if let Some(raw_bytes) = raw_bytes_for_plugin {
                     let received_at = SystemTime::now()
@@ -766,7 +759,7 @@ impl SerialService {
                                 }
                             }
                         }
-                        flush_pending(&mut pending);
+                        flush_pending(&mut pending, false);
                         last_emit = Instant::now();
                         if fatal_err.is_some() {
                             break;
@@ -780,7 +773,8 @@ impl SerialService {
                 }
             }
 
-            flush_pending(&mut pending);
+            flush_pending(&mut pending, false);
+            flush_pending(&mut pending, true);
             if let Some(err_msg) = fatal_err {
                 sink.emit(ToolEvent {
                     tool: "serial".into(),
@@ -924,33 +918,36 @@ impl ToolService for SerialService {
                         "none" | "" => "",
                         other => other,
                     };
-                    let (bytes, audit_line): (Vec<u8>, Option<String>) =
-                        if mode.eq_ignore_ascii_case("hex") {
-                            let parsed = devkit_core::hexutil::parse_hex(raw_text)
-                                .map_err(|e| anyhow!("HEX 发送内容无效: {e}"))?;
-                            (
-                                parsed,
-                                Some(format!("{} [TX HEX] {}", host_timestamp(), raw_text.trim())),
-                            )
+                    let hex_mode = mode.eq_ignore_ascii_case("hex");
+                    let bytes = if hex_mode {
+                        devkit_core::hexutil::parse_hex(raw_text)
+                            .map_err(|e| anyhow!("HEX 发送内容无效: {e}"))?
+                    } else {
+                        let mut full = raw_text.to_string();
+                        if !newline_suffix.is_empty() && !full.ends_with(newline_suffix) {
+                            full.push_str(newline_suffix);
+                        }
+                        full.into_bytes()
+                    };
+                    let audit_line = if is_secret {
+                        let mut r = redactor
+                            .lock()
+                            .map_err(|_| anyhow!("serial secret redactor unavailable"))?;
+                        if hex_mode {
+                            r.register_bytes(&bytes);
                         } else {
-                            let mut full = raw_text.to_string();
-                            if !newline_suffix.is_empty() && !full.ends_with(newline_suffix) {
-                                full.push_str(newline_suffix);
-                            }
-                            let audit = if is_secret {
-                                if let Ok(mut r) = redactor.lock() {
-                                    r.register_secret(raw_text.trim_end_matches(&['\r', '\n'][..]));
-                                }
-                                None
-                            } else {
-                                Some(format!(
-                                    "{} [TX] {}",
-                                    host_timestamp(),
-                                    tx_audit_line(&full)
-                                ))
-                            };
-                            (full.into_bytes(), audit)
-                        };
+                            r.register_text(raw_text.trim_end_matches(['\r', '\n']));
+                        }
+                        None
+                    } else if hex_mode {
+                        Some(format!("{} [TX HEX] {}", host_timestamp(), raw_text.trim()))
+                    } else {
+                        Some(format!(
+                            "{} [TX] {}",
+                            host_timestamp(),
+                            tx_audit_line(&String::from_utf8_lossy(&bytes))
+                        ))
+                    };
 
                     let byte_len = bytes.len();
                     if !is_secret {
@@ -2924,14 +2921,227 @@ mod tests {
     #[test]
     fn formats_hex_stream_with_16_byte_lines_across_batches() {
         let mut col = 0usize;
-        let first = format_hex_stream(&[0x48, 0x65, 0x6C], &mut col);
+        let mut redactor = SerialRxRedactor::default();
+        let first = redactor.redact(&[0x48, 0x65, 0x6C]).hex(&mut col);
         assert_eq!(first, "48 65 6C ");
         assert_eq!(col, 3);
         let rest: Vec<u8> = (0..14).collect();
-        let second = format_hex_stream(&rest, &mut col);
+        let second = redactor.redact(&rest).hex(&mut col);
         // 3 + 14 = 17 \u5b57\u8282\uff1a\u7b2c 16 \u4e2a\u5b57\u8282\u540e\u6362\u884c\uff0c\u5269 1 \u5b57\u8282\u7559\u5728\u4e0b\u4e00\u884c
         assert_eq!(second, "00 01 02 03 04 05 06 07 08 09 0A 0B 0C\r\n0D ");
         assert_eq!(col, 1);
+    }
+
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hex_secret_pty_roundtrip_switch_modes_and_export_log() {
+        struct Capture(StdMutex<Vec<ToolEvent>>);
+        impl EventSink for Capture {
+            fn emit(&self, event: ToolEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        impl Capture {
+            fn display(&self) -> String {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.event_type == "data")
+                    .filter_map(|e| e.payload["text"].as_str())
+                    .collect()
+            }
+            async fn wait_for(&self, expected: &str) {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if self.display().contains(expected) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("missing {expected:?} in {:?}", self.display()));
+            }
+        }
+        struct ExportUi(String);
+        impl HostUiBridge for ExportUi {
+            fn pick_directory(&self, _: &str) -> BoxFuture<'_, Option<String>> {
+                Box::pin(async { Some(self.0.clone()) })
+            }
+            fn pick_file(
+                &self,
+                _: &str,
+                _: Vec<(String, Vec<String>)>,
+            ) -> BoxFuture<'_, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn open_path(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("devkit_hex_secret_pty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("export")).unwrap();
+        let (mut master, mut slave) = serialport::TTYPort::pair().unwrap();
+        master.set_timeout(Duration::from_secs(2)).unwrap();
+        slave.set_exclusive(false).unwrap();
+        let path = slave.name().unwrap();
+        drop(slave);
+        let capture = Arc::new(Capture(StdMutex::new(Vec::new())));
+        let hub = Arc::new(Mutex::new(StreamHub::new()));
+        let svc = SerialService::new(
+            capture.clone(),
+            Arc::new(ConfigStore::new(dir.join("config.json"))),
+            Arc::new(ExportUi(dir.join("export").to_string_lossy().into_owned())),
+            hub.clone(),
+        );
+        let opened = svc
+            .invoke(
+                "p",
+                "open",
+                json!({"path": path, "baudRate":115200, "hexView":true}),
+            )
+            .await
+            .unwrap();
+        let log_path = PathBuf::from(opened["logPath"].as_str().unwrap());
+        let fake = b"DemoPass42";
+        svc.invoke("p", "write", json!({"text":"DemoPass42", "secret":true}))
+            .await
+            .unwrap();
+        let mut sent = [0u8; 10];
+        master.read_exact(&mut sent).unwrap();
+        assert_eq!(&sent, fake);
+
+        master.write_all(b"RX: Demo").unwrap();
+        capture.wait_for("52 58 3A 20 ").await;
+        assert!(!capture.display().contains("44 65 6D 6F"));
+        tokio::time::sleep(HEX_IDLE_BREAK + Duration::from_millis(30)).await;
+        svc.invoke("p", "hex:set", json!(false)).await.unwrap();
+        master.write_all(b"Pass42\r\nOK\n").unwrap();
+        capture.wait_for("[REDACTED]\r\nOK").await;
+        svc.invoke("p", "hex:set", json!(true)).await.unwrap();
+        master.write_all(b"DemoPass42\n").unwrap();
+        capture.wait_for("** ** ** ** ** ** ** ** ** ** 0A ").await;
+        tokio::time::sleep(HEX_IDLE_BREAK + Duration::from_millis(30)).await;
+        master.write_all(&[0xff, 0x00, 0x80, 0x7f]).unwrap();
+        capture.wait_for("\r\nFF 00 80 7F ").await;
+
+        // Actual secret HEX TX must not appear in the host log; normal TX must.
+        svc.invoke(
+            "p",
+            "write",
+            json!({"mode":"hex", "text":"CA FE F0 0D", "secret":true}),
+        )
+        .await
+        .unwrap();
+        let mut binary = [0u8; 4];
+        master.read_exact(&mut binary).unwrap();
+        assert_eq!(binary, [0xca, 0xfe, 0xf0, 0x0d]);
+        master.write_all(&[0xca, 0xfe]).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        master.write_all(&[0xf0, 0x0d, 0x0a]).unwrap();
+        capture.wait_for("** ** ** ** 0A ").await;
+
+        // Plugin-originated secret goes through the real StreamHub write callback.
+        hub.lock()
+            .await
+            .write_to_session(
+                Transport::Serial,
+                "p",
+                opened["connectionId"].as_u64().unwrap(),
+                None,
+                b"PluginFake77".to_vec(),
+                true,
+            )
+            .unwrap();
+        let mut plugin = [0u8; 12];
+        master.read_exact(&mut plugin).unwrap();
+        assert_eq!(&plugin, b"PluginFake77");
+        svc.invoke("p", "hex:set", json!(false)).await.unwrap();
+        master.write_all(b"PluginFake77\r\n").unwrap();
+        svc.invoke("p", "write", json!({"mode":"hex", "text":"AB CD"}))
+            .await
+            .unwrap();
+        let mut normal = [0u8; 2];
+        master.read_exact(&mut normal).unwrap();
+        assert_eq!(normal, [0xab, 0xcd]);
+
+        let writer = svc.sessions.lock().await["p"].log_writer.clone();
+        let log = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                writer.flush_sync();
+                let text = fs::read_to_string(&log_path).unwrap();
+                if text.contains("[TX HEX] AB CD") && text.matches("[REDACTED]").count() >= 4 {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("redacted RX and normal TX must reach disk");
+        let displayed = capture.display();
+        println!("IPC={displayed:?}\nDISK_LOG={log:?}");
+        for forbidden in [
+            "DemoPass42",
+            "44 65 6D 6F",
+            "50 61 73 73 34 32",
+            "CA FE F0 0D",
+            "CA FE",
+            "F0 0D",
+            "PluginFake77",
+        ] {
+            assert!(!displayed.contains(forbidden), "display leak: {forbidden}");
+            assert!(!log.contains(forbidden), "log leak: {forbidden}");
+        }
+        let exported = svc.invoke("p", "log:mem-save", Value::Null).await.unwrap();
+        let copy = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
+        assert_eq!(copy, log);
+        println!("EXPORTED_LOG_IDENTICAL=true");
+        // A final ambiguous prefix must never be emitted in clear, even on close.
+        svc.invoke("p", "hex:set", json!(true)).await.unwrap();
+        let rx = svc.sessions.lock().await["p"].rx_bytes.clone();
+        let before = rx.load(Ordering::Relaxed);
+        let display_before = capture.display().len();
+        master.write_all(b"Demo").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rx.load(Ordering::Relaxed) < before + 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        svc.invoke("p", "close", Value::Null).await.unwrap();
+        drop(master);
+        drop(writer);
+        let final_display = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let text = capture.display();
+                if text[display_before..].contains("** ** ** ** ") {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("close must mask ambiguous prefix");
+        assert!(!final_display[display_before..].contains("44 65 6D 6F"));
+        let closed_log = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let text = fs::read_to_string(&log_path).unwrap();
+                if text.matches("[REDACTED]").count() > log.matches("[REDACTED]").count() {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("close marker must reach disk");
+        assert!(!closed_log.contains("Demo"));
+        println!("CLOSE_PREFIX_MASKED=true");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
